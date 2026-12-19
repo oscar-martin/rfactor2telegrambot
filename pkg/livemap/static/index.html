@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <title>rFactor2 LiveMap</title>
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="session">
+      <span id="conn" class="conn conn-connecting" role="status" aria-live="polite"></span>
+      <div class="session-titles">
+        <h1 id="trackName">LiveMap</h1>
+        <p id="sessionName" class="muted"></p>
+      </div>
+    </div>
+    <div class="session-stats">
+      <div class="stat"><span class="stat-label" data-i18n="remaining"></span><span id="remaining" class="stat-value">--:--</span></div>
+      <div class="stat"><span class="stat-label" data-i18n="phase"></span><span id="phase" class="stat-value">-</span></div>
+      <div class="stat flags" id="sectorFlags" aria-label="Sector flags">
+        <span class="flag" data-sector="0">S1</span><span class="flag" data-sector="1">S2</span><span class="flag" data-sector="2">S3</span>
+      </div>
+      <div class="stat"><span class="stat-label" data-i18n="weather"></span><span id="weather" class="stat-value">-</span></div>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="map-panel">
+      <svg id="map" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMidYMid meet" viewBox="0 0 1000 600" role="img" aria-label="Track map">
+        <g id="trackLayer"></g>
+        <g id="carsLayer"></g>
+      </svg>
+      <div id="overlay" class="overlay" hidden><p id="overlayText"></p></div>
+    </section>
+
+    <section class="tower-panel">
+      <table class="tower" aria-live="off">
+        <thead>
+          <tr>
+            <th class="c-pos">P</th>
+            <th class="c-drv" data-i18n="driver"></th>
+            <th class="c-gap" data-i18n="gap"></th>
+            <th class="c-int" data-i18n="interval"></th>
+            <th class="c-last" data-i18n="last"></th>
+            <th class="c-best" data-i18n="best"></th>
+            <th class="c-st"></th>
+          </tr>
+        </thead>
+        <tbody id="towerBody"></tbody>
+      </table>
+    </section>
+  </main>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

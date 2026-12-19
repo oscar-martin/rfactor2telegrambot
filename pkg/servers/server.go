@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"sync/atomic"
 
 	"github.com/oscar-martin/rfactor2telegrambot/pkg/livemap"
 	"github.com/oscar-martin/rfactor2telegrambot/pkg/model"
@@ -33,7 +34,10 @@ func (s Sectors) TimeLap() float64 {
 }
 
 type Server struct {
-	mu                              *sync.Mutex
+	mu *sync.Mutex
+	// connecting guards against two readers for the same server. It is a
+	// pointer because Server values are copied around.
+	connecting                      *atomic.Bool
 	ID                              string `json:"id"`
 	URL                             string `json:"url"`
 	Name                            string
@@ -63,6 +67,7 @@ type Server struct {
 func NewServer(id, url, domain string) Server {
 	return Server{
 		mu:                   &sync.Mutex{},
+		connecting:           &atomic.Bool{},
 		ID:                   id,
 		URL:                  url,
 		LiveMapDomain:        domain,
@@ -83,8 +88,10 @@ func (s *Server) eventHandler() {
 		select {
 		case ss := <-startedChan:
 			if ss.ServerID == s.ID {
-				s.SessionStarted = ss
-
+				// SessionStarted is owned by the websocket reader goroutine
+				if s.cancelDownloadingChan != nil {
+					close(s.cancelDownloadingChan)
+				}
 				s.cancelDownloadingChan = make(chan bool)
 				// fetch session data and send it to the channel
 				go retryWithCancel(func() error {
@@ -152,15 +159,21 @@ func (s Server) StatusAndName() string {
 	return fmt.Sprintf("%s %s", s.Status(), s.Name)
 }
 
-func (s *Server) reset() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.ReceivingData = false
-	s.StartSessionPendingNotification = false
+// clearDriverStats forgets the per-driver stats of the current session.
+func (s *Server) clearDriverStats() {
 	s.BestSectorsForDriver = make(map[string]Sectors)
 	s.DriverToCarId = make(map[string]string)
 	s.BestLapForDriver = make(map[string]int)
 	s.TopSpeedForDriver = make(map[string]map[int]float64)
+}
+
+// reset publishes the "no session" state. It must run on the goroutine that
+// owns the session state (the websocket reader), and it does not hold any
+// lock while it sends on the channels.
+func (s *Server) reset() {
+	s.ReceivingData = false
+	s.StartSessionPendingNotification = false
+	s.clearDriverStats()
 	s.SessionStarted = model.ServerStarted{}
 	{
 		body := map[string][]model.StandingHistoryDriverData{}

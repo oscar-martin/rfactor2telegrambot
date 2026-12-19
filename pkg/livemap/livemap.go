@@ -2,14 +2,15 @@ package livemap
 
 import (
 	"bufio"
+	"embed"
 	"encoding/json"
-	"fmt"
-	"html/template"
+	"errors"
 	"image"
+	"io/fs"
 	"log"
-	"math"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,50 +21,61 @@ import (
 
 	"github.com/gorilla/mux"
 	"github.com/gorilla/websocket"
-	"github.com/llgcode/draw2d"
-	"github.com/llgcode/draw2d/draw2dsvg"
 	"github.com/nicksnyder/go-i18n/v2/i18n"
 )
 
-type Point struct {
-	X    float64 `json:"x"`
-	Y    float64 `json:"y"`
-	Z    float64 `json:"z"`
-	Type int     `json:"type"`
+//go:embed static
+var staticFiles embed.FS
+
+const (
+	// flushInterval caps how often a frame is sent to the browsers. Updates
+	// arriving in between are merged into the next frame.
+	flushInterval = 100 * time.Millisecond
+
+	writeWait  = 10 * time.Second
+	pongWait   = 60 * time.Second
+	pingPeriod = 25 * time.Second
+)
+
+var upgrader = websocket.Upgrader{
+	ReadBufferSize:    1024,
+	WriteBufferSize:   16 * 1024,
+	EnableCompression: true,
 }
 
-type AIW []Point
-
-var upgrader = websocket.Upgrader{} // use default options
-
 type LiveMap struct {
-	sessionRunning      bool
-	serverId            string
-	path                string
-	svgTrackResource    resources.Resource
-	selectedSessionData model.SelectedSessionData
-	gc                  draw2d.GraphicContext
-	svgMetadata         layout.SvgMetadata
-	carsPositionChan    <-chan []model.CarPosition
-	carsPosition        []model.CarPosition
-	loc                 *i18n.Localizer
-	mu                  sync.Mutex
+	serverId string
+	path     string
+	loc      *i18n.Localizer
+
+	mu             sync.Mutex
+	sessionRunning bool
+	track          *frameTrack
+	transform      *trackTransform
+	sessionInfo    *model.SessionInfo
+	standings      []model.StandingDriverData
+	dirty          bool
+	clients        map[*client]struct{}
+
+	standingsChan   <-chan model.LiveStandingData
+	sessionInfoChan <-chan model.LiveSessionInfoData
 }
 
 func NewLiveMap(r *mux.Router, serverId, path string, loc *i18n.Localizer) *LiveMap {
 	lm := &LiveMap{
-		serverId:         serverId,
-		sessionRunning:   false,
-		path:             path,
-		carsPositionChan: pubsub.CarsPositionPubSub.Subscribe(pubsub.PubSubCarsPositionPreffix + serverId),
-		carsPosition:     []model.CarPosition{},
-		loc:              loc,
-		mu:               sync.Mutex{},
+		serverId:        serverId,
+		path:            path,
+		loc:             loc,
+		clients:         map[*client]struct{}{},
+		standingsChan:   pubsub.LiveStandingDataPubSub.SubscribeLatest(pubsub.PubSubDriversSessionPreffix + serverId),
+		sessionInfoChan: pubsub.LiveSessionInfoDataPubSub.SubscribeLatest(pubsub.PubSubSessionInfoPreffix + serverId),
 	}
 
-	go lm.updateCarsPosition()
+	go lm.run()
 
-	lm.addHandlers(r, path)
+	if r != nil {
+		lm.addHandlers(r)
+	}
 	return lm
 }
 
@@ -71,336 +83,237 @@ func (lm *LiveMap) GetPath() string {
 	return lm.path
 }
 
-func (lm *LiveMap) updateCarsPosition() {
-	for carsPosition := range lm.carsPositionChan {
-		lm.mu.Lock()
-		if !lm.sessionRunning {
+// run merges the incoming updates and broadcasts at most one frame per
+// flushInterval, and only when at least one browser is connected.
+func (lm *LiveMap) run() {
+	ticker := time.NewTicker(flushInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case lsd := <-lm.standingsChan:
+			lm.mu.Lock()
+			lm.standings = lsd.Drivers
+			lm.dirty = true
 			lm.mu.Unlock()
-			continue
+		case lsi := <-lm.sessionInfoChan:
+			si := lsi.SessionInfo
+			lm.mu.Lock()
+			lm.sessionInfo = &si
+			lm.dirty = true
+			lm.mu.Unlock()
+		case <-ticker.C:
+			lm.flush()
 		}
-		transformedCarsPosition := make([]model.CarPosition, len(carsPosition))
-		for i, carPosition := range carsPosition {
-			if lm.gc != nil {
-				transformedCarsPosition[i] = carPosition
-				p := lm.transformPosition(carPosition.X, carPosition.Z, layout.ScaleSVG)
-				transformedCarsPosition[i].X = p.X
-				transformedCarsPosition[i].Z = p.Z
-			}
-		}
-		lm.carsPosition = transformedCarsPosition
-		lm.mu.Unlock()
 	}
 }
 
+func (lm *LiveMap) flush() {
+	lm.mu.Lock()
+	if !lm.dirty || len(lm.clients) == 0 {
+		lm.mu.Unlock()
+		return
+	}
+	lm.dirty = false
+	msg, err := lm.encodeLocked()
+	clients := make([]*client, 0, len(lm.clients))
+	for c := range lm.clients {
+		clients = append(clients, c)
+	}
+	lm.mu.Unlock()
+
+	if err != nil {
+		log.Printf("livemap %s: encoding frame: %s", lm.serverId, err)
+		return
+	}
+	for _, c := range clients {
+		c.enqueue(msg)
+	}
+}
+
+// encodeLocked builds the current frame. lm.mu must be held.
+func (lm *LiveMap) encodeLocked() ([]byte, error) {
+	// The session counts as running as soon as session data arrives, so the
+	// timing tower works while the track map is still being downloaded.
+	running := lm.sessionRunning || (lm.sessionInfo != nil && lm.sessionInfo.TrackName != "")
+	f := buildFrame(running, lm.track, lm.sessionInfo, lm.standings, lm.transform)
+	return json.Marshal(f)
+}
+
 func (lm *LiveMap) StartSession(ssd model.SelectedSessionData, svgTrackResource resources.Resource) {
+	md, err := readSvgMetadata(svgTrackResource.FilePath())
+	if err != nil {
+		log.Printf("livemap %s: %s", lm.serverId, err)
+	}
+
 	lm.mu.Lock()
 	defer lm.mu.Unlock()
-
-	lm.selectedSessionData = ssd
-	lm.svgTrackResource = svgTrackResource
-	svgPath := lm.svgTrackResource.FilePath()
-
-	// open the svg file and read the three last lines
-	svgFile, err := os.Open(svgPath)
-	if err != nil {
-		log.Printf("Error opening svg file: %s", err)
-		return
-	}
-	defer svgFile.Close()
-
-	// Create a scanner to read the file line by line
-	scanner := bufio.NewScanner(svgFile)
-
-	// Variables to store the last two lines
-	var lastLine, secondLastLine string
-
-	// Read the file line by line
-	for scanner.Scan() {
-		secondLastLine = lastLine
-		lastLine = scanner.Text()
-	}
-
-	// Check for errors during scanning
-	if err := scanner.Err(); err != nil {
-		log.Println("Error reading file:", err)
-		return
-	}
-
-	// Print the second-to-last line
-	if secondLastLine != "" {
-		err = json.Unmarshal([]byte(secondLastLine), &lm.svgMetadata)
-		if err != nil {
-			log.Printf("Error unmarshalling svg metadata: %s", err)
-			return
-		}
-		lm.svgMetadata.Rect = image.Rect(0, 0, int(lm.svgMetadata.Width), int(lm.svgMetadata.Height))
-		lm.gc = draw2dsvg.NewGraphicContext(draw2dsvg.NewSvg())
-	} else {
-		log.Println("The file does not have the required metadata")
-	}
-
-	log.Printf("LiveMap endpoint started for Server %s\n", lm.serverId)
 	lm.sessionRunning = true
+	lm.dirty = true
+	if err != nil {
+		// the timing tower still works without the map
+		lm.track = nil
+		lm.transform = nil
+	} else {
+		tr := newTrackTransform(md, layout.ScaleSVG)
+		lm.transform = &tr
+		lm.track = &frameTrack{
+			URL:    "/resources/" + svgTrackResource.FileName(),
+			Width:  md.Width,
+			Height: md.Height,
+		}
+	}
+	log.Printf("LiveMap endpoint started for Server %s (track %s)\n", lm.serverId, ssd.Track.Name)
 }
 
 func (lm *LiveMap) StopSession() {
 	lm.mu.Lock()
 	defer lm.mu.Unlock()
 	lm.sessionRunning = false
+	lm.track = nil
+	lm.transform = nil
+	lm.standings = nil
+	lm.sessionInfo = nil
+	lm.dirty = true
 }
 
-func (lm *LiveMap) websocketHandler() func(w http.ResponseWriter, r *http.Request) {
-	return func(w http.ResponseWriter, r *http.Request) {
-		c, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			log.Print("upgrade:", err)
+// readSvgMetadata reads the JSON metadata that layout.BuildLayoutSVG appends
+// to the SVG as a comment (the line before the closing "-->").
+func readSvgMetadata(svgPath string) (layout.SvgMetadata, error) {
+	var md layout.SvgMetadata
+	f, err := os.Open(svgPath)
+	if err != nil {
+		return md, err
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
+	var lastLine, secondLastLine string
+	for scanner.Scan() {
+		secondLastLine = lastLine
+		lastLine = scanner.Text()
+	}
+	if err := scanner.Err(); err != nil {
+		return md, err
+	}
+	if strings.TrimSpace(secondLastLine) == "" {
+		return md, errors.New("the svg file does not have the required metadata")
+	}
+	if err := json.Unmarshal([]byte(secondLastLine), &md); err != nil {
+		return md, err
+	}
+	md.Rect = image.Rect(0, 0, int(md.Width), int(md.Height))
+	return md, nil
+}
+
+// client is one browser connected to the livemap websocket.
+type client struct {
+	conn *websocket.Conn
+	// send holds at most one pending frame: a slow browser skips frames
+	// instead of slowing down the others.
+	send chan []byte
+}
+
+func (c *client) enqueue(msg []byte) {
+	for {
+		select {
+		case c.send <- msg:
+			return
+		default:
+		}
+		select {
+		case <-c.send:
+		default:
+		}
+	}
+}
+
+func (lm *LiveMap) register(c *client) {
+	lm.mu.Lock()
+	defer lm.mu.Unlock()
+	lm.clients[c] = struct{}{}
+	// send the current state at once instead of waiting for the next update
+	if msg, err := lm.encodeLocked(); err == nil {
+		c.enqueue(msg)
+	}
+}
+
+func (lm *LiveMap) unregister(c *client) {
+	lm.mu.Lock()
+	defer lm.mu.Unlock()
+	delete(lm.clients, c)
+}
+
+func (lm *LiveMap) websocketHandler(w http.ResponseWriter, r *http.Request) {
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		log.Print("livemap upgrade:", err)
+		return
+	}
+	c := &client{conn: conn, send: make(chan []byte, 1)}
+	lm.register(c)
+	defer lm.unregister(c)
+
+	done := make(chan struct{})
+	go c.readPump(done)
+	c.writePump(done)
+}
+
+// readPump processes control frames (pong, close) and ignores any text the
+// browser sends. It closes done when the connection is gone.
+func (c *client) readPump(done chan<- struct{}) {
+	defer close(done)
+	c.conn.SetReadLimit(4096)
+	_ = c.conn.SetReadDeadline(time.Now().Add(pongWait))
+	c.conn.SetPongHandler(func(string) error {
+		return c.conn.SetReadDeadline(time.Now().Add(pongWait))
+	})
+	for {
+		if _, _, err := c.conn.ReadMessage(); err != nil {
 			return
 		}
-		defer c.Close()
-		mt, message, err := c.ReadMessage()
-		if err != nil {
-			log.Println("read:", err)
+		_ = c.conn.SetReadDeadline(time.Now().Add(pongWait))
+	}
+}
+
+func (c *client) writePump(done <-chan struct{}) {
+	ping := time.NewTicker(pingPeriod)
+	defer func() {
+		ping.Stop()
+		_ = c.conn.Close()
+	}()
+	for {
+		select {
+		case <-done:
 			return
-		}
-		log.Printf("recv: %s (%d)", message, mt)
-		t := time.NewTicker(100 * time.Millisecond)
-		for {
-			select {
-			case <-t.C:
-				lm.mu.Lock()
-				bytes, err := json.Marshal(lm.carsPosition)
-				lm.mu.Unlock()
-				if err != nil {
-					log.Println("marshal:", err)
-					return
-				}
-				err = c.WriteMessage(mt, bytes)
-				if err != nil {
-					log.Println("write:", err)
-					return
-				}
-			case <-r.Context().Done():
-				log.Print("websocket closed\n")
-				t.Stop()
+		case msg := <-c.send:
+			_ = c.conn.SetWriteDeadline(time.Now().Add(writeWait))
+			if err := c.conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+				return
+			}
+		case <-ping.C:
+			_ = c.conn.SetWriteDeadline(time.Now().Add(writeWait))
+			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
 				return
 			}
 		}
 	}
 }
 
-type Data struct {
-	WebSocketURL string
-	TrackURL     string
-	Width        int
-	Height       int
-	Scale        float64
-}
-
-func (lm *LiveMap) livemapHandler(serverId string) func(w http.ResponseWriter, r *http.Request) {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if !lm.sessionRunning {
-			msg := lm.loc.MustLocalize(&i18n.LocalizeConfig{
-				// MessageID: "menus.backTo",
-				DefaultMessage: &i18n.Message{
-					ID:    "livemap.noSessionsRunning",
-					Other: "No sessions running",
-				},
-			})
-			_, _ = fmt.Fprint(w, msg)
-			return
-		} else if lm.svgTrackResource.IsZero() {
-			msg := lm.loc.MustLocalize(&i18n.LocalizeConfig{
-				// MessageID: "menus.backTo",
-				DefaultMessage: &i18n.Message{
-					ID:    "livemap.trackMapNotAvailable",
-					Other: "The track map is not yet available",
-				},
-			})
-			_, _ = fmt.Fprint(w, msg)
-			return
-		}
-		e := Data{
-			WebSocketURL: "ws://" + r.Host + serverId + "/livemap",
-			TrackURL:     "http://" + r.Host + "/resources/" + lm.svgTrackResource.FileName(),
-			Width:        int(lm.svgMetadata.Width),
-			Height:       int(lm.svgMetadata.Height),
-			Scale:        (1.0 - layout.ScaleSVG),
-		}
-		_ = homeTemplate.Execute(w, e)
+func (lm *LiveMap) addHandlers(r *mux.Router) {
+	static, err := fs.Sub(staticFiles, "static")
+	if err != nil {
+		panic(err)
 	}
-}
-
-func (lm *LiveMap) addHandlers(r *mux.Router, serverId string) {
-	r.HandleFunc("/livemap", lm.websocketHandler())
-	r.HandleFunc("/live", lm.livemapHandler(serverId))
-}
-
-// Flips the image around the Y axis.
-func invertY(gc draw2d.GraphicContext, rect image.Rectangle, factor float64) {
-	height := rect.Max.Y
-	gc.Translate(0, float64(height))
-	gc.Scale(1.0, -1.0)
-}
-
-func (lm *LiveMap) transformPosition(dataX, dataZ float64, factor float64) Point {
-	lm.gc.Save()
-	lm.gc.MoveTo(dataX*(1.0-factor)+lm.svgMetadata.OffsetX, dataZ*(1.0-factor)+lm.svgMetadata.OffsetZ)
-	invertY(lm.gc, lm.svgMetadata.Rect, factor)
-	if lm.svgMetadata.Rotate {
-		lm.gc.Rotate(math.Pi / 2)
-		f := lm.svgMetadata.Width / lm.svgMetadata.Height
-		lm.gc.Translate(0, -f*float64(lm.svgMetadata.Rect.Max.Y))
+	index, err := fs.ReadFile(static, "index.html")
+	if err != nil {
+		panic(err)
 	}
-	x, y := lm.gc.LastPoint()
-	lp := []float64{x, y}
-	m := lm.gc.GetMatrixTransform()
-	m.Transform(lp)
-	lm.gc.Restore()
-	return Point{X: lp[0], Y: 0.0, Z: lp[1], Type: 0}
+	r.HandleFunc("/livemap", lm.websocketHandler)
+	r.HandleFunc("/live", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = w.Write(index)
+	})
+	r.PathPrefix("/assets/").Handler(http.StripPrefix(lm.path+"/assets/", http.FileServer(http.FS(static))))
 }
-
-var homeTemplate = template.Must(template.New("").Parse(`
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>rFactor2 LiveMap</title>
-</head>
-<body>
-
-  <!-- SVG container -->
-	<svg id="svgContainer" width="{{ .Width }}" height="{{ .Height }}" xmlns="http://www.w3.org/2000/svg"></svg>
-
-  <script>
-    const trackUrl = '{{ .TrackURL }}';
-    const wsUrl = '{{ .WebSocketURL }}';
-
-    // SVG container element
-    const svgContainer = document.getElementById('svgContainer');
-
-		const cars = new Map();
-
-    // WebSocket connection
-    const socket = new WebSocket(wsUrl);
-
-    // Connection opened event
-    socket.addEventListener('open', (event) => {
-      console.log('WebSocket connection opened:', event);
-			socket.send("start");
-    });
-
-    // Listen for messages from the server
-    socket.addEventListener('message', (event) => {
-      // Parse the received JSON data
-      const driversData = JSON.parse(event.data);
-
-			const driversAlive = new Set();
-
-			var i = 0;
-			for (const data of driversData) {
-				const x = data.x;
-				const y = data.z;
-				const id = data.dri;
-
-				// add driver as alive
-				driversAlive.add(data.dri);
-
-				var carElements = null;
-				if (!cars.has(id)) {
-					carElements = buildCar(id);
-					cars.set(id, carElements);
-				} else {
-					carElements = cars.get(id);
-				}
-				if (i < driversData.length - 1) {
-					drawCar(carElements, x, y, '#EEEEEE', '#393939');
-				} else {
-					// leader
-					drawCar(carElements, x, y, '#E7E772', '#393939');
-				}
-				i++;
-			}
-
-			// finally, delete element from non-alive drivers
-			allDrivers = cars.keys()
-			for (const dri of allDrivers) {
-				if (!driversAlive.has(dri)) {
-					const carElements = cars.get(dri);
-					carElements.car.remove();
-					cars.delete(dri);
-				}
-			}
-		});
-
-    // Connection closed event
-    socket.addEventListener('close', (event) => {
-      console.log('WebSocket connection closed:', event);
-    });
-
-    // Connection error event
-    socket.addEventListener('error', (event) => {
-      console.error('WebSocket connection error:', event);
-    });
-
-		function buildCar(id) {
-			const carElement = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-			const circleElement = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-			const textElement = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-
-			textElement.setAttribute('text-anchor', 'middle');
-			textElement.setAttribute('dy', '.3em');
-			textElement.setAttribute('stroke-width', '2px');
-			textElement.setAttribute('font-size', '20px');
-			textElement.textContent = id;
-			circleElement.setAttribute('r', 25); // Radius, adjust as needed
-			circleElement.setAttribute('stroke', '#111111'); // Color, adjust as needed
-			circleElement.setAttribute('stroke-width', '2px');
-			carElement.appendChild(circleElement);
-			carElement.appendChild(textElement);
-
-			svgContainer.appendChild(carElement);
-
-			return {circle: circleElement, text: textElement, car: carElement};
-		}
-
-    // Function to draw a circle on the SVG
-    function drawCar(carElements, x, y, bColor, fColor) {
-			const circleElement = carElements.circle;
-			const textElement = carElements.text;
-			const carElement = carElements.car;
-
-			textElement.setAttribute('x', x);
-			textElement.setAttribute('y', y);
-			textElement.setAttribute('stroke', fColor);
-			circleElement.setAttribute('cx', x);
-      circleElement.setAttribute('cy', y);
-			circleElement.setAttribute('fill', bColor);
-    }
-
-    // Function to download and display the SVG
-    async function downloadAndDisplaySVG(url) {
-      try {
-        // Fetch the SVG file
-        const response = await fetch(url);
-
-        if (!response.ok) {
-          throw new Error(` + "`Failed to fetch SVG: ${response.statusText}`" + `);
-        }
-
-        // Get the SVG content as text
-        const svgText = await response.text();
-
-        // Insert the SVG into the container
-        svgContainer.innerHTML = svgText;
-      } catch (error) {
-        console.error(error.message);
-      }
-    }
-
-    // Call the function to download and display the SVG
-    downloadAndDisplaySVG(trackUrl);
-  </script>
-</body>
-</html>
-`))

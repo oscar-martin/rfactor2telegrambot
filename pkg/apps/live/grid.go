@@ -45,26 +45,14 @@ func NewGridApp(bot *tgbotapi.BotAPI, appMenu menus.ApplicationMenu, serverID st
 		serverID:                      serverID,
 		loc:                           loc,
 		appName:                       appName,
-		liveStandingDataUpdateChan:    pubsub.LiveStandingDataPubSub.Subscribe(pubsub.PubSubDriversSessionPreffix + serverID),
-		liveSessionInfoDataUpdateChan: pubsub.LiveSessionInfoDataPubSub.Subscribe(pubsub.PubSubSessionInfoPreffix + serverID),
+		liveStandingDataUpdateChan:    pubsub.LiveStandingDataPubSub.SubscribeLatest(pubsub.PubSubDriversSessionPreffix + serverID),
+		liveSessionInfoDataUpdateChan: pubsub.LiveSessionInfoDataPubSub.SubscribeLatest(pubsub.PubSubSessionInfoPreffix + serverID),
 	}
 
-	go ga.liveStandingDataUpdater()
-	go ga.liveSessionInfoDataUpdater()
+	// a single goroutine owns the updates, so they never overwrite each other
+	go ga.updater()
 
 	return ga
-}
-
-func (ga *GridApp) liveStandingDataUpdater() {
-	for dss := range ga.liveStandingDataUpdateChan {
-		ga.update(dss, ga.liveSessionInfoData)
-	}
-}
-
-func (ga *GridApp) liveSessionInfoDataUpdater() {
-	for lsi := range ga.liveSessionInfoDataUpdateChan {
-		ga.update(ga.liveStandingData, lsi)
-	}
 }
 
 func (ga *GridApp) update(lsd model.LiveStandingData, lsi model.LiveSessionInfoData) {
@@ -334,4 +322,21 @@ func getGridInlineKeyboard(serverID, liveMapUrl string, loc *i18n.Localizer) tgb
 			tgbotapi.NewInlineKeyboardButtonURL(getInlineKeyboardLiveMap(loc), liveMapUrl),
 		),
 	)
+}
+
+func (ga *GridApp) updater() {
+	for {
+		select {
+		case dss, ok := <-ga.liveStandingDataUpdateChan:
+			if !ok {
+				return
+			}
+			ga.update(dss, ga.liveSessionInfoData)
+		case lsi, ok := <-ga.liveSessionInfoDataUpdateChan:
+			if !ok {
+				return
+			}
+			ga.update(ga.liveStandingData, lsi)
+		}
+	}
 }

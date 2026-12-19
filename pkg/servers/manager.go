@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/oscar-martin/rfactor2telegrambot/pkg/livemap"
@@ -60,6 +61,12 @@ func (sm *Manager) initializeServers(ws *webserver.Manager) error {
 	// set up the goroutine to publish live data
 	for i := range sm.servers {
 		sm.servers[i].Name = sm.servers[i].ID
+		if sm.servers[i].mu == nil {
+			sm.servers[i].mu = &sync.Mutex{}
+		}
+		if sm.servers[i].connecting == nil {
+			sm.servers[i].connecting = &atomic.Bool{}
+		}
 		sm.servers[i].BestSectorsForDriver = make(map[string]Sectors)
 		sm.servers[i].BestLapForDriver = make(map[string]int)
 		sm.servers[i].TopSpeedForDriver = make(map[string]map[int]float64)
@@ -139,23 +146,16 @@ func (sm *Manager) initializeServers(ws *webserver.Manager) error {
 	return nil
 }
 
+// checkServersOnline starts a websocket reader for every server. A reader
+// that is already connecting or connected returns at once, so this is safe to
+// call on every tick.
 func (sm *Manager) checkServersOnline() {
-	wg := sync.WaitGroup{}
 	for i := range sm.servers {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			if !sm.servers[idx].WebSocketRunning {
-				// set up the ws client
-				go func() {
-					// fmt.Printf("Starting websocket reader for server %s\n", sm.servers[idx].ID)
-					err := sm.servers[idx].WebSocketReader(sm.ctx)
-					if err != nil {
-						log.Printf("Error reading websocket: %s", err.Error())
-					}
-				}()
+		go func(srv *Server) {
+			err := srv.WebSocketReader(sm.ctx)
+			if err != nil && sm.ctx.Err() == nil {
+				log.Printf("Error reading websocket of server %s: %s", srv.ID, err.Error())
 			}
-		}(i)
+		}(&sm.servers[i])
 	}
-	wg.Wait()
 }

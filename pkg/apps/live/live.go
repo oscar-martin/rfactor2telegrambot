@@ -3,6 +3,7 @@ package live
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/oscar-martin/rfactor2telegrambot/pkg/apps"
@@ -34,14 +35,14 @@ type LiveApp struct {
 func NewLiveApp(ctx context.Context, bot *tgbotapi.BotAPI, ss []servers.Server, appMenu menus.ApplicationMenu, sm *settings.Manager, loc *i18n.Localizer) (*LiveApp, error) {
 	liveSessionInfoUpdateChans := []<-chan model.LiveSessionInfoData{}
 	for _, server := range ss {
-		liveSessionInfoUpdateChans = append(liveSessionInfoUpdateChans, pubsub.LiveSessionInfoDataPubSub.Subscribe(pubsub.PubSubSessionInfoPreffix+server.ID))
+		liveSessionInfoUpdateChans = append(liveSessionInfoUpdateChans, pubsub.LiveSessionInfoDataPubSub.SubscribeLatest(pubsub.PubSubSessionInfoPreffix+server.ID))
 	}
 	la := &LiveApp{
 		bot:                        bot,
 		appMenu:                    appMenu,
 		liveSessionInfoUpdateChans: liveSessionInfoUpdateChans,
 		loc:                        loc,
-		servers:                    ss,
+		servers:                    slices.Clone(ss), // own copy: the originals are written by the websocket readers
 	}
 
 	la.accepters = []apps.Accepter{}

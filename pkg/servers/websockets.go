@@ -3,9 +3,13 @@ package servers
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log"
 	"math"
+	"net/http"
 	"net/url"
+	"path"
 	"slices"
 	"sort"
 	"strings"
@@ -21,151 +25,204 @@ const (
 	mtStandingHistory = "standingsHistory"
 	mtStandings       = "standings"
 	mtSessionInfo     = "sessionInfo"
+
+	// dataTimeout is how long the server may stay silent before the session
+	// is considered stopped (the socket stays open).
+	dataTimeout = 5 * time.Second
+	// readLimit protects against a broken peer sending a huge frame.
+	readLimit = 16 << 20
 )
 
 type Message struct {
-	MessageType string `json:"type"`
-	Body        any    `json:"body,omitempty"`
+	MessageType string          `json:"type"`
+	Body        json.RawMessage `json:"body,omitempty"`
 }
 
+// controlPanelURL builds the websocket URL of the rFactor2 control panel from
+// the server's HTTP URL: https gives wss, anything else gives ws.
+func controlPanelURL(serverURL string) (string, error) {
+	raw := strings.TrimSpace(serverURL)
+	if !strings.Contains(raw, "://") {
+		raw = "http://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", err
+	}
+	if u.Host == "" {
+		return "", fmt.Errorf("invalid server url %q", serverURL)
+	}
+	scheme := "ws"
+	if strings.EqualFold(u.Scheme, "https") || strings.EqualFold(u.Scheme, "wss") {
+		scheme = "wss"
+	}
+	ws := url.URL{Scheme: scheme, Host: u.Host, Path: path.Join("/", u.Path, "/websocket/controlpanel")}
+	return ws.String(), nil
+}
+
+// WebSocketReader connects to the rFactor2 server and processes its messages
+// until the connection fails or ctx is cancelled. Only one reader runs per
+// server: a call while another one is connecting or connected returns nil.
 func (s *Server) WebSocketReader(ctx context.Context) error {
-	if s.WebSocketRunning {
+	if s.connecting == nil {
+		return errors.New("server not created with NewServer")
+	}
+	if !s.connecting.CompareAndSwap(false, true) {
 		return nil
 	}
+	defer s.connecting.Store(false)
 
-	defer func() {
-		s.WebSocketRunning = false
-		s.reset()
-	}()
-
-	// init channels
-	s.reset()
-
-	urlString := strings.TrimPrefix(strings.TrimPrefix(s.URL, "https://"), "http://")
-	u := url.URL{Scheme: "ws", Host: urlString, Path: "/websocket/controlpanel"}
-
-	// log.Printf("trying to connect to %s", u.String())
-	dealer := &websocket.Dialer{
-		HandshakeTimeout:  10 * time.Second,
-		EnableCompression: true,
-	}
-	c, _, err := dealer.Dial(u.String(), nil)
+	wsURL, err := controlPanelURL(s.URL)
 	if err != nil {
-		log.Printf("Error connecting to %s: %s", u.String(), err.Error())
 		return err
 	}
 
+	dialer := &websocket.Dialer{
+		Proxy:             http.ProxyFromEnvironment,
+		HandshakeTimeout:  10 * time.Second,
+		EnableCompression: true,
+	}
+	c, _, err := dialer.DialContext(ctx, wsURL, nil)
+	if err != nil {
+		return fmt.Errorf("connecting to %s: %w", wsURL, err)
+	}
+	defer c.Close()
+	c.SetReadLimit(readLimit)
+
+	// unblock ReadJSON when the bot shuts down
+	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+	defer stop()
+
 	s.WebSocketRunning = true
-	log.Printf("connected to %s", u.String())
+	log.Printf("connected to %s", wsURL)
 	s.LiveSessionInfoDataChan <- s.fromMessageToLiveSessionInfoData(s.Name, s.ID, &model.SessionInfo{})
 
-	defer c.Close()
-	doneErr := make(chan error)
-
-	messageChan := make(chan Message)
-	go s.dispatchMessage(ctx, messageChan, doneErr)
-
+	messages := make(chan Message, 32)
+	readErr := make(chan error, 1)
 	go func() {
-		defer close(doneErr)
+		defer close(messages)
 		for {
 			var m Message
-			err = c.ReadJSON(&m)
-			if err != nil {
-				log.Println("read error:", err)
-				doneErr <- err
+			if err := c.ReadJSON(&m); err != nil {
+				readErr <- err
 				return
 			}
-			messageChan <- m
+			messages <- m
 		}
 	}()
-	return <-doneErr
+
+	// dispatchMessages owns the session state; it returns when the reader
+	// goroutine closes the channel.
+	s.dispatchMessages(messages)
+
+	s.WebSocketRunning = false
+	s.reset()
+
+	err = <-readErr
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	log.Printf("connection to %s closed: %s", wsURL, err)
+	return err
 }
 
-func (s *Server) dispatchMessage(ctx context.Context, messageChan <-chan Message, doneChan <-chan error) {
-	timeoutTime := 5 * time.Second
-	timeout := time.After(timeoutTime)
+func (s *Server) dispatchMessages(messages <-chan Message) {
+	idle := time.NewTimer(dataTimeout)
+	defer idle.Stop()
 
 	for {
 		select {
-		case <-doneChan:
-			return
-		case <-timeout:
-			// fmt.Printf("timeout waiting for message: %s\n", s.Name)
-			s.reset()
-			timeout = time.After(timeoutTime)
-		case m := <-messageChan:
-			timeout = time.After(timeoutTime)
-			if !s.ReceivingData {
-				s.StartSessionPendingNotification = true
+		case m, ok := <-messages:
+			if !ok {
+				return
 			}
-			s.ReceivingData = true
-			if m.MessageType == mtStandingHistory {
-				shdd := map[string][]model.StandingHistoryDriverData{}
-				jsonData, err := json.Marshal(m.Body)
-				if err != nil {
-					log.Printf("Error marshalling standingsHistory: %s\n", err.Error())
-					continue
+			if !idle.Stop() {
+				select {
+				case <-idle.C:
+				default:
 				}
-				err = json.Unmarshal(jsonData, &shdd)
-				if err != nil {
-					log.Printf("Error unmarshalling standingsHistory: %s\n", err.Error())
-					continue
-				}
-				s.LiveStandingHistoryChan <- s.fromMessageToLiveStandingHistoryData(s.Name, s.ID, &shdd)
-			} else if m.MessageType == mtStandings {
-				sdd := []model.StandingDriverData{}
-				jsonData, err := json.Marshal(m.Body)
-				if err != nil {
-					log.Printf("Error marshalling standings: %s\n", err.Error())
-					continue
-				}
-				err = json.Unmarshal(jsonData, &sdd)
-				if err != nil {
-					log.Printf("Error unmarshalling standings: %s\n", err.Error())
-					continue
-				}
-				if s.StartSessionPendingNotification &&
-					s.SessionStarted.ServerID != "" &&
-					len(sdd) > 0 /* player */ {
-					s.StartSessionPendingNotification = false
-					// only send the notification once at least one player comes in
-					// otherwise, it's probably a session that was already running when the bot started
-					log.Printf("Signaling First Driver entered in server %s. Session: %s\n", s.Name, s.SessionStarted.SessionType)
-					s.FirstDriverEnteredChan <- s.SessionStarted
-				}
-
-				lsd, cp := s.fromMessageToLiveStandingData(s.Name, s.ID, sdd)
-				s.LiveStandingChan <- lsd
-				s.CarsPositionChan <- cp
-
-			} else if m.MessageType == mtSessionInfo {
-				si := model.SessionInfo{}
-				jsonData, err := json.Marshal(m.Body)
-				if err != nil {
-					log.Printf("Error marshalling sessionInfo: %s\n", err.Error())
-					continue
-				}
-				err = json.Unmarshal(jsonData, &si)
-				if err != nil {
-					log.Printf("Error unmarshalling sessionInfo: %s\n", err.Error())
-					continue
-				}
-				if s.SessionStarted.ServerID == "" {
-					log.Printf("Server %s started receiving data for session: %s\n", s.Name, si.Session)
-					ss := model.ServerStarted{
-						ServerName:  s.Name,
-						ServerID:    s.ID,
-						SessionType: si.Session,
-						TrackName:   si.TrackName,
-						EventTime:   si.CurrentEventTime,
-					}
-					s.ServerStartedChan <- ss
-				}
-
-				s.LiveSessionInfoDataChan <- s.fromMessageToLiveSessionInfoData(s.Name, s.ID, &si)
 			}
+			idle.Reset(dataTimeout)
+			s.handleMessage(m)
+		case <-idle.C:
+			// publish the stopped state once, not on every timeout
+			if s.ReceivingData {
+				s.reset()
+			}
+			idle.Reset(dataTimeout)
 		}
 	}
+}
+
+func (s *Server) handleMessage(m Message) {
+	if !s.ReceivingData {
+		s.StartSessionPendingNotification = true
+	}
+	s.ReceivingData = true
+
+	switch m.MessageType {
+	case mtStandingHistory:
+		shdd := map[string][]model.StandingHistoryDriverData{}
+		if err := json.Unmarshal(m.Body, &shdd); err != nil {
+			log.Printf("Error unmarshalling standingsHistory: %s\n", err.Error())
+			return
+		}
+		s.LiveStandingHistoryChan <- s.fromMessageToLiveStandingHistoryData(s.Name, s.ID, &shdd)
+
+	case mtStandings:
+		sdd := []model.StandingDriverData{}
+		if err := json.Unmarshal(m.Body, &sdd); err != nil {
+			log.Printf("Error unmarshalling standings: %s\n", err.Error())
+			return
+		}
+		if s.StartSessionPendingNotification &&
+			s.SessionStarted.ServerID != "" &&
+			len(sdd) > 0 /* player */ {
+			s.StartSessionPendingNotification = false
+			// only send the notification once at least one player comes in
+			// otherwise, it's probably a session that was already running when the bot started
+			log.Printf("Signaling First Driver entered in server %s. Session: %s\n", s.Name, s.SessionStarted.SessionType)
+			s.FirstDriverEnteredChan <- s.SessionStarted
+		}
+
+		lsd, cp := s.fromMessageToLiveStandingData(s.Name, s.ID, sdd)
+		s.LiveStandingChan <- lsd
+		s.CarsPositionChan <- cp
+
+	case mtSessionInfo:
+		si := model.SessionInfo{}
+		if err := json.Unmarshal(m.Body, &si); err != nil {
+			log.Printf("Error unmarshalling sessionInfo: %s\n", err.Error())
+			return
+		}
+		s.trackSessionChange(si)
+		s.LiveSessionInfoDataChan <- s.fromMessageToLiveSessionInfoData(s.Name, s.ID, &si)
+	}
+}
+
+// trackSessionChange announces a new session when data starts to arrive and
+// when the session type or the track changes on a running server (practice ->
+// qualifying, or a new event). Per-driver stats are cleared on a change so
+// best sectors and top speeds do not leak from one session into the next.
+func (s *Server) trackSessionChange(si model.SessionInfo) {
+	started := s.SessionStarted
+	if started.ServerID != "" && started.SessionType == si.Session && started.TrackName == si.TrackName {
+		return
+	}
+	if started.ServerID == "" {
+		log.Printf("Server %s started receiving data for session: %s\n", s.Name, si.Session)
+	} else {
+		log.Printf("Server %s changed session: %s/%s -> %s/%s\n", s.Name, started.TrackName, started.SessionType, si.TrackName, si.Session)
+		s.clearDriverStats()
+	}
+	s.SessionStarted = model.ServerStarted{
+		ServerName:  s.Name,
+		ServerID:    s.ID,
+		SessionType: si.Session,
+		TrackName:   si.TrackName,
+		EventTime:   si.CurrentEventTime,
+	}
+	s.ServerStartedChan <- s.SessionStarted
 }
 
 func (s *Server) fromMessageToLiveStandingHistoryData(serverName, serverID string, idToDriverDataSlice *map[string][]model.StandingHistoryDriverData) model.LiveStandingHistoryData {

@@ -50,26 +50,14 @@ func NewStintApp(bot *tgbotapi.BotAPI, appMenu menus.ApplicationMenu, serverID, 
 		serverURL:                         serverURL,
 		loc:                               loc,
 		appName:                           appName,
-		liveStandingHistoryDataUpdateChan: pubsub.LiveStandingHistoryPubSub.Subscribe(pubsub.PubSubStintDataPreffix + serverID),
-		liveSessionInfoDataUpdateChan:     pubsub.LiveSessionInfoDataPubSub.Subscribe(pubsub.PubSubSessionInfoPreffix + serverID),
+		liveStandingHistoryDataUpdateChan: pubsub.LiveStandingHistoryPubSub.SubscribeLatest(pubsub.PubSubStintDataPreffix + serverID),
+		liveSessionInfoDataUpdateChan:     pubsub.LiveSessionInfoDataPubSub.SubscribeLatest(pubsub.PubSubSessionInfoPreffix + serverID),
 	}
 
-	go sa.liveStandingHistoryDataUpdater()
-	go sa.liveSessionInfoDataUpdater()
+	// a single goroutine owns the updates, so they never overwrite each other
+	go sa.updater()
 
 	return sa
-}
-
-func (sa *StintApp) liveStandingHistoryDataUpdater() {
-	for lsd := range sa.liveStandingHistoryDataUpdateChan {
-		sa.update(lsd, sa.liveSessionInfoData)
-	}
-}
-
-func (sa *StintApp) liveSessionInfoDataUpdater() {
-	for lsi := range sa.liveSessionInfoDataUpdateChan {
-		sa.update(sa.liveStandingHistoryData, lsi)
-	}
 }
 
 func (sa *StintApp) update(lsd model.LiveStandingHistoryData, lsi model.LiveSessionInfoData) {
@@ -408,4 +396,21 @@ func (sa *StintApp) driversTextMarkup() (text string, markup tgbotapi.InlineKeyb
 
 	markup = tgbotapi.NewInlineKeyboardMarkup(buttons...)
 	return
+}
+
+func (sa *StintApp) updater() {
+	for {
+		select {
+		case lsd, ok := <-sa.liveStandingHistoryDataUpdateChan:
+			if !ok {
+				return
+			}
+			sa.update(lsd, sa.liveSessionInfoData)
+		case lsi, ok := <-sa.liveSessionInfoDataUpdateChan:
+			if !ok {
+				return
+			}
+			sa.update(sa.liveStandingHistoryData, lsi)
+		}
+	}
 }

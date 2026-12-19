@@ -55,12 +55,12 @@ func NewServerApp(bot *tgbotapi.BotAPI, appMenu menus.ApplicationMenu, serverID,
 		appMenu:                       appMenu,
 		serverID:                      serverID,
 		loc:                           loc,
-		liveSessionInfoDataUpdateChan: pubsub.LiveSessionInfoDataPubSub.Subscribe(pubsub.PubSubSessionInfoPreffix + serverID),
+		liveSessionInfoDataUpdateChan: pubsub.LiveSessionInfoDataPubSub.SubscribeLatest(pubsub.PubSubSessionInfoPreffix + serverID),
 		trackThumbnailDataUpdateChan:  pubsub.TrackThumbnailPubSub.Subscribe(pubsub.PubSubThumbnailPreffix + serverID),
 	}
 
-	go sa.liveSessionInfoUpdater()
-	go sa.trackThumbnailUpdater()
+	// a single goroutine owns the updates, so they never overwrite each other
+	go sa.updater()
 
 	gridAppMenu := menus.NewApplicationMenu("", serverID, sa, loc)
 	gridApp := NewGridApp(bot, gridAppMenu, serverID, sa.getButtonGridTitle(), loc)
@@ -127,18 +127,6 @@ func (sa *ServerApp) getButtonInfoTitle() string {
 		},
 	})
 	return msg
-}
-
-func (sa *ServerApp) liveSessionInfoUpdater() {
-	for si := range sa.liveSessionInfoDataUpdateChan {
-		sa.update(si, sa.trackThumbnailData)
-	}
-}
-
-func (sa *ServerApp) trackThumbnailUpdater() {
-	for t := range sa.trackThumbnailDataUpdateChan {
-		sa.update(sa.liveSessionInfoData, t)
-	}
 }
 
 func (sa *ServerApp) Menu() tgbotapi.ReplyKeyboardMarkup {
@@ -318,5 +306,22 @@ func (sa *ServerApp) AcceptButton(button string) (bool, func(ctx context.Context
 		}
 		// fmt.Print("SERVER: FALSE\n")
 		return false, nil
+	}
+}
+
+func (sa *ServerApp) updater() {
+	for {
+		select {
+		case si, ok := <-sa.liveSessionInfoDataUpdateChan:
+			if !ok {
+				return
+			}
+			sa.update(si, sa.trackThumbnailData)
+		case t, ok := <-sa.trackThumbnailDataUpdateChan:
+			if !ok {
+				return
+			}
+			sa.update(sa.liveSessionInfoData, t)
+		}
 	}
 }

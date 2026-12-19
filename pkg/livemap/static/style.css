@@ -1,0 +1,201 @@
+:root {
+  --bg: #0f1115;
+  --panel: #171a21;
+  --panel-2: #1e222b;
+  --line: #2a2f3a;
+  --text: #e8eaed;
+  --muted: #9aa0aa;
+  --leader: #f2c94c;
+  --car: #e8eaed;
+  --car-stroke: #111;
+  --selected: #4fc3f7;
+  --purple: #b388ff;
+  --green: #4caf50;
+  --yellow: #ffd54f;
+  --red: #ef5350;
+  --pit: #29b6f6;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+}
+
+.muted { color: var(--muted); }
+
+/* ---------- top bar ---------- */
+.topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 24px;
+  padding: 10px 16px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+
+.session { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.session-titles { min-width: 0; }
+.session h1 { margin: 0; font-size: 1.1rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.session p { margin: 2px 0 0; font-size: .85rem; }
+
+.conn {
+  flex: none;
+  width: 12px; height: 12px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.conn-open { background: var(--green); box-shadow: 0 0 8px var(--green); }
+.conn-connecting { background: var(--yellow); animation: blink 1s infinite; }
+.conn-closed { background: var(--red); }
+@keyframes blink { 50% { opacity: .3; } }
+
+.session-stats { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; }
+.stat { display: flex; flex-direction: column; }
+.stat-label { font-size: .7rem; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+.stat-value { font-variant-numeric: tabular-nums; font-weight: 600; }
+
+.flags { flex-direction: row; gap: 4px; }
+.flag {
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: .75rem;
+  font-weight: 700;
+  background: var(--panel-2);
+  color: var(--muted);
+  border: 1px solid var(--line);
+}
+.flag.yellow { background: var(--yellow); color: #111; border-color: var(--yellow); }
+
+/* ---------- layout ---------- */
+.layout {
+  flex: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(340px, 520px);
+  min-height: 0;
+}
+
+.map-panel {
+  position: relative;
+  min-height: 0;
+  padding: 8px;
+}
+
+#map { width: 100%; height: 100%; display: block; }
+
+.overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(15, 17, 21, .7);
+  font-size: 1.2rem;
+  text-align: center;
+  padding: 24px;
+}
+.overlay[hidden] { display: none; }
+
+.tower-panel {
+  overflow: auto;
+  border-left: 1px solid var(--line);
+  background: var(--panel);
+}
+
+/* ---------- timing tower ---------- */
+.tower {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+  font-size: .9rem;
+}
+.tower th {
+  position: sticky;
+  top: 0;
+  background: var(--panel-2);
+  color: var(--muted);
+  font-weight: 600;
+  font-size: .72rem;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  text-align: right;
+  padding: 8px 6px;
+  z-index: 1;
+}
+.tower td { padding: 6px; text-align: right; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.tower .c-pos { width: 2.5em; text-align: center; font-weight: 700; }
+.tower .c-drv { text-align: left; }
+.tower .c-st { width: 3.5em; text-align: center; }
+
+.tower tbody tr { cursor: pointer; transition: background-color .6s; }
+.tower tbody tr:hover { background: var(--panel-2); }
+.tower tbody tr.selected { background: rgba(79, 195, 247, .15); }
+.tower tbody tr.leader .c-pos { color: var(--leader); }
+.tower tbody tr.up { background: rgba(76, 175, 80, .25); transition: none; }
+.tower tbody tr.down { background: rgba(239, 83, 80, .2); transition: none; }
+.tower tbody tr.garage { opacity: .5; }
+
+.drv { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.cls-bar { flex: none; width: 4px; height: 1.4em; border-radius: 2px; }
+.drv-code { font-weight: 700; }
+.drv-name { color: var(--muted); font-size: .8rem; overflow: hidden; text-overflow: ellipsis; max-width: 12em; }
+
+.best-overall { color: var(--purple); font-weight: 700; }
+
+.badge {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: .68rem;
+  font-weight: 700;
+}
+.badge.pit { background: var(--pit); color: #111; }
+.badge.gar { background: var(--line); color: var(--text); }
+.badge.fin { background: var(--text); color: #111; }
+.badge.out { background: var(--red); color: #111; }
+
+/* ---------- track: the SVG is drawn black/grey for the bot's PNGs;
+   recolour it for the dark page (CSS wins over presentation attributes) ---------- */
+#trackLayer [stroke="#000000"] { stroke: #4a5160; }
+#trackLayer [stroke="#888888"] { stroke: #2c313c; }
+
+/* ---------- cars on the map ---------- */
+.car circle { stroke: var(--car-stroke); }
+.car text {
+  font-weight: 700;
+  text-anchor: middle;
+  dominant-baseline: central;
+  fill: #111;
+  pointer-events: none;
+}
+.car { cursor: pointer; }
+.car.garage { opacity: .35; }
+.car.pitting circle { stroke: var(--pit); }
+.car.selected circle { stroke: var(--selected); }
+
+/* ---------- small screens: tower below the map ---------- */
+@media (max-width: 900px) {
+  /* stack map and tower; a block layout never grows wider than the screen */
+  .layout { display: block; }
+  .map-panel { padding: 4px; }
+  /* the map takes the height its proportions need, no empty bands */
+  #map { height: auto; max-height: 65vh; }
+  .tower-panel { border-left: none; border-top: 1px solid var(--line); overflow-x: auto; }
+  .tower { font-size: .85rem; }
+  .tower td, .tower th { padding: 6px 4px; }
+  .tower .c-int, .tower .c-last { display: none; }
+  .drv-name { display: none; }
+  .topbar { padding: 8px 12px; gap: 8px 16px; }
+  .session-stats { gap: 12px; }
+}
