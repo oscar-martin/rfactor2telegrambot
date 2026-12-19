@@ -49,6 +49,15 @@ func sanitizeServerName(name string) string {
 	return strings.TrimSpace(fixed)
 }
 
+// displayName is the server name shown in the live menu: the name the rF2
+// server reports, or the configured one while there is no session info.
+func displayName(lsid model.LiveSessionInfoData) string {
+	if lsid.SessionInfo.ServerName != "" {
+		return lsid.SessionInfo.ServerName
+	}
+	return lsid.ServerName
+}
+
 func NewServerApp(bot *tgbotapi.BotAPI, appMenu menus.ApplicationMenu, serverID, serverURL string, loc *i18n.Localizer) *ServerApp {
 	sa := &ServerApp{
 		bot:                           bot,
@@ -160,8 +169,12 @@ func (sa *ServerApp) AcceptButton(button string) (bool, func(ctx context.Context
 	defer sa.mu.Unlock()
 
 	// fmt.Printf("SERVER: button: %s. appName: %s\n", button, sa.sessionInfo.ServerName)
-	if sanitizeServerName(button) == sa.liveSessionInfoData.ServerName ||
-		sanitizeServerName(button) == sa.getButtonInfoTitle()+" "+sa.liveSessionInfoData.ServerName {
+	// the live menu labels the server with displayName, which can differ
+	// from the configured name used by the submenu buttons
+	name := sanitizeServerName(button)
+	if name == displayName(sa.liveSessionInfoData) ||
+		name == sa.liveSessionInfoData.ServerName ||
+		name == sa.getButtonInfoTitle()+" "+sa.liveSessionInfoData.ServerName {
 		return true, func(ctx context.Context, chatId int64) error {
 			if !sa.liveSessionInfoData.SessionInfo.WebSocketRunning {
 				message := sa.loc.MustLocalize(&i18n.LocalizeConfig{

@@ -99,8 +99,8 @@ func (la *LiveApp) update(lsid model.LiveSessionInfoData) {
 	defer la.mu.Unlock()
 	for idx := range la.servers {
 		if la.servers[idx].ID == lsid.ServerID {
-			if lsid.SessionInfo.ServerName != "" {
-				la.servers[idx].Name = lsid.SessionInfo.ServerName
+			if name := displayName(lsid); name != "" {
+				la.servers[idx].Name = name
 			}
 			la.servers[idx].WebSocketRunning = lsid.SessionInfo.WebSocketRunning
 			la.servers[idx].ReceivingData = lsid.SessionInfo.ReceivingData
