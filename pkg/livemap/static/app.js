@@ -7,7 +7,7 @@
   const I18N = {
     es: {
       remaining: 'Restante', phase: 'Fase', weather: 'Pista / Aire', driver: 'Piloto', gap: 'Líder',
-      interval: 'Int.', last: 'Última', best: 'Mejor', waiting: 'Esperando a que empiece una sesión…',
+      interval: 'Int.', last: 'Última', best: 'Mejor', sectors: 'Sectores', top: 'Punta', waiting: 'Esperando a que empiece una sesión…',
       noTrack: 'El mapa del circuito aún no está disponible', connecting: 'Conectando…',
       reconnecting: 'Conexión perdida. Reconectando…', leader: 'Líder', lap: 'V', laps: 'V',
       phases: ['Antes de la sesión', 'Vuelta de reconocimiento', 'Parrilla', 'Vuelta de formación',
@@ -15,7 +15,7 @@
     },
     en: {
       remaining: 'Remaining', phase: 'Phase', weather: 'Track / Air', driver: 'Driver', gap: 'Leader',
-      interval: 'Int.', last: 'Last', best: 'Best', waiting: 'Waiting for a session to start…',
+      interval: 'Int.', last: 'Last', best: 'Best', sectors: 'Sectors', top: 'Top', waiting: 'Waiting for a session to start…',
       noTrack: 'The track map is not available yet', connecting: 'Connecting…',
       reconnecting: 'Connection lost. Reconnecting…', leader: 'Leader', lap: 'L', laps: 'L',
       phases: ['Before session', 'Reconnaissance laps', 'Grid walk-through', 'Formation lap',
@@ -32,6 +32,7 @@
   const mapEl = $('map');
   const trackLayer = $('trackLayer');
   const carsLayer = $('carsLayer');
+  const sectorsLayer = $('sectorsLayer');
   const towerBody = $('towerBody');
   const overlay = $('overlay');
   const overlayText = $('overlayText');
@@ -47,6 +48,13 @@
   let frameInterval = 250; // ms, smoothed
   let session = null;
   let sessionReceivedAt = 0;
+  let shownRemaining = null; // s, so the clock never jumps back up by a second
+  // the timing tower is calm: it refreshes every TOWER_INTERVAL, and at once
+  // when the order changes, a lap ends or a car enters or leaves the pits
+  const TOWER_INTERVAL = 5000;
+  let lastTowerAt = 0;
+  let towerOrder = '';
+  let towerEvents = '';
 
   // ---------- formatting ----------
   function fmtLap(s) {
@@ -100,6 +108,7 @@
     if (url === trackUrl) return;
     trackUrl = url;
     trackLayer.replaceChildren();
+    resetSectors();
     if (!track) return;
 
     trackSize = { width: track.width, height: track.height };
@@ -119,10 +128,128 @@
       svg.setAttribute('height', track.height);
       svg.setAttribute('overflow', 'visible');
       trackLayer.replaceChildren(svg);
+      sectors.pending = true;
     } catch (err) {
       console.error('track map:', err);
       trackUrl = null; // retry on the next frame
     }
+  }
+
+  // ---------- sectors ----------
+  // The server learns where each sector starts from the cars. The lines are
+  // drawn across the racing line, and each sector's stretch of track turns
+  // yellow under a local yellow flag.
+  const SECTOR_SAMPLES = 800;
+  const sectors = { pending: false, path: null, local: [], map: [], width: 0, overlays: [], key: '' };
+
+  function resetSectors() {
+    sectorsLayer.replaceChildren();
+    Object.assign(sectors, { pending: false, path: null, local: [], map: [], width: 0, overlays: [], key: '' });
+  }
+
+  // prepareTrackPath samples the racing line, in its own coordinates (for the
+  // yellow overlays, drawn next to it) and in map coordinates (for the lines).
+  function prepareTrackPath() {
+    const paths = [...trackLayer.querySelectorAll('path')];
+    const main = trackLayer.querySelector('[stroke="#000000"] path')
+      || paths.sort((a, b) => b.getTotalLength() - a.getTotalLength())[0];
+    if (!main) return false;
+    const own = main.getScreenCTM();
+    const map = mapEl.getScreenCTM();
+    if (!own || !map) return false;
+    const toMap = map.inverse().multiply(own);
+    const total = main.getTotalLength();
+    const local = [];
+    const mapped = [];
+    for (let i = 0; i < SECTOR_SAMPLES; i++) {
+      const p = main.getPointAtLength((total * i) / SECTOR_SAMPLES);
+      local.push({ x: p.x, y: p.y });
+      mapped.push(new DOMPoint(p.x, p.y).matrixTransform(toMap));
+    }
+    const group = main.parentNode;
+    const strokeWidth = parseFloat(group.getAttribute('stroke-width')) || 9;
+    sectors.width = strokeWidth * Math.hypot(toMap.a, toMap.b);
+    sectors.overlays = [1, 2, 3].map(() => {
+      const o = document.createElementNS(SVG_NS, 'path');
+      o.classList.add('sector-yellow');
+      group.appendChild(o);
+      return o;
+    });
+    Object.assign(sectors, { path: main, local, map: mapped, pending: false, key: '' });
+    return true;
+  }
+
+  function nearestSample(x, y) {
+    let best = 0;
+    let bestD = Infinity;
+    sectors.map.forEach((p, i) => {
+      const d = (p.x - x) ** 2 + (p.y - y) ** 2;
+      if (d < bestD) { bestD = d; best = i; }
+    });
+    return best;
+  }
+
+  function updateSectors(lines, flags) {
+    if (sectors.pending && !prepareTrackPath()) return;
+    if (!sectors.path) return;
+    const key = JSON.stringify(lines) + carRadius.toFixed(2);
+    if (key !== sectors.key) {
+      sectors.key = key;
+      drawSectorLines(lines);
+    }
+    sectors.overlays.forEach((o, k) => {
+      const yellow = String(flags[k] || '').toUpperCase().includes('YELLOW');
+      o.classList.toggle('on', yellow && o.hasAttribute('d'));
+    });
+  }
+
+  function drawSectorLines(lines) {
+    sectorsLayer.replaceChildren();
+    const n = sectors.map.length;
+    const idx = {};
+    lines.forEach((l) => {
+      const i = nearestSample(l.x, l.y);
+      idx[l.s] = i;
+      const a = sectors.map[(i - 3 + n) % n];
+      const b = sectors.map[(i + 3) % n];
+      const len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+      const nx = -(b.y - a.y) / len;
+      const ny = (b.x - a.x) / len;
+      const p = sectors.map[i];
+      const h = sectors.width * 0.85;
+      const line = document.createElementNS(SVG_NS, 'line');
+      line.setAttribute('x1', p.x - nx * h);
+      line.setAttribute('y1', p.y - ny * h);
+      line.setAttribute('x2', p.x + nx * h);
+      line.setAttribute('y2', p.y + ny * h);
+      line.setAttribute('stroke-width', Math.max(sectors.width * 0.18, carRadius * 0.16));
+      line.classList.add('sector-line');
+      if (l.s === 1) line.classList.add('finish');
+      const label = document.createElementNS(SVG_NS, 'text');
+      label.setAttribute('x', p.x + nx * (h + carRadius * 0.9));
+      label.setAttribute('y', p.y + ny * (h + carRadius * 0.9));
+      label.setAttribute('font-size', carRadius * 0.8);
+      label.classList.add('sector-label');
+      label.textContent = `S${l.s}`;
+      sectorsLayer.append(line, label);
+    });
+
+    // the yellow stretches need the three lines
+    if (idx[1] === undefined || idx[2] === undefined || idx[3] === undefined) {
+      sectors.overlays.forEach((o) => o.removeAttribute('d'));
+      return;
+    }
+    const ahead = (a, b) => (b - a + n) % n;
+    // the path may run against the direction of the race
+    const forward = ahead(idx[1], idx[2]) < ahead(idx[1], idx[3]);
+    [1, 2, 3].forEach((s, k) => {
+      const next = (s % 3) + 1;
+      const from = forward ? idx[s] : idx[next];
+      const to = forward ? idx[next] : idx[s];
+      const pts = [];
+      for (let steps = 0; steps <= ahead(from, to); steps++) pts.push(sectors.local[(from + steps) % n]);
+      sectors.overlays[k].setAttribute('d', 'M ' + pts.map((p) => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(' L '));
+    });
   }
 
   // ---------- cars ----------
@@ -139,7 +266,8 @@
     const row = document.createElement('tr');
     row.innerHTML = '<td class="c-pos"></td><td class="c-drv"><div class="drv"><span class="cls-bar"></span>'
       + '<span class="drv-code"></span><span class="drv-name"></span></div></td>'
-      + '<td class="c-gap"></td><td class="c-int"></td><td class="c-last"></td><td class="c-best"></td><td class="c-st"></td>';
+      + '<td class="c-gap"></td><td class="c-int"></td><td class="c-last"></td><td class="c-best"></td>'
+      + '<td class="c-sec"><span></span><span></span><span></span></td><td class="c-top"></td><td class="c-st"></td>';
     row.addEventListener('click', () => select(id));
     const cells = {
       pos: row.querySelector('.c-pos'),
@@ -150,6 +278,8 @@
       int: row.querySelector('.c-int'),
       last: row.querySelector('.c-last'),
       best: row.querySelector('.c-best'),
+      sec: [...row.querySelectorAll('.c-sec span')],
+      top: row.querySelector('.c-top'),
       st: row.querySelector('.c-st'),
     };
 
@@ -162,22 +292,33 @@
     return c;
   }
 
-  // Markers keep the same size on screen (11-16 px radius) whatever the
+  // Markers keep the same size on screen (12-17 px radius) whatever the
   // track size or the screen width, so they stay readable on a phone.
   function updateRadius() {
     const rect = mapEl.getBoundingClientRect();
     const scale = Math.min(rect.width / trackSize.width, rect.height / trackSize.height);
     if (!(scale > 0)) return;
-    const px = Math.max(11, Math.min(16, rect.width / 60));
+    const px = Math.max(12, Math.min(17, rect.width / 55));
     carRadius = px / scale;
     cars.forEach((c) => sizeMarker(c));
   }
-  window.addEventListener('resize', updateRadius);
+  window.addEventListener('resize', () => { updateRadius(); sectors.key = ''; });
 
   function sizeMarker(c) {
     c.circle.setAttribute('r', carRadius);
-    c.circle.setAttribute('stroke-width', Math.max(2, carRadius * 0.12));
-    c.label.setAttribute('font-size', carRadius * 0.72);
+    c.circle.setAttribute('stroke-width', carRadius * 0.12);
+    c.label.setAttribute('font-size', carRadius * 0.66);
+    fitLabel(c);
+  }
+
+  // a three letter code always fits inside the circle, whatever the font
+  function fitLabel(c) {
+    if ((c.label.textContent || '').length >= 3) {
+      c.label.setAttribute('textLength', carRadius * 1.42);
+      c.label.setAttribute('lengthAdjust', 'spacingAndGlyphs');
+    } else {
+      c.label.removeAttribute('textLength');
+    }
   }
 
   function setText(el, value) {
@@ -219,6 +360,7 @@
     lastFrameAt = now;
 
     if (!f.running) {
+      towerOrder = '';
       session = null;
       updateSession();
       loadTrack(null);
@@ -227,14 +369,22 @@
       return;
     }
 
+    // the session time only moves when the server sends new session info
+    // (about once a second); car frames in between repeat the same time
+    const prev = session;
     session = f.session;
-    sessionReceivedAt = now;
+    if (!prev || !session || session.et !== prev.et || session.session !== prev.session) sessionReceivedAt = now;
+    if (!prev || !session || session.session !== prev.session) shownRemaining = null;
     updateSession();
     loadTrack(f.track);
+    updateSectors(f.sectorLines || [], (f.session && f.session.sectorFlags) || []);
     showOverlay(f.track ? '' : t.noTrack);
 
     const bestOverall = f.cars.reduce((b, c) => (c.best > 0 && (b <= 0 || c.best < b) ? c.best : b), 0);
     const alive = new Set();
+    const order = f.cars.map((d) => d.id).join(',');
+    const events = f.cars.map((d) => `${d.laps}:${d.last}:${d.fin || ''}:${d.pit ? 1 : 0}:${d.garage ? 1 : 0}`).join(',');
+    const towerDue = now - lastTowerAt >= TOWER_INTERVAL || order !== towerOrder || events !== towerEvents;
 
     f.cars.forEach((d, idx) => {
       alive.add(d.id);
@@ -244,11 +394,16 @@
         cars.set(d.id, c);
       }
       updateMarker(c, d, idx === 0, now);
-      updateRow(c, d, idx === 0, bestOverall);
+      if (towerDue) updateRow(c, d, idx === 0, bestOverall, f.bests);
     });
 
     cars.forEach((c) => { if (!alive.has(c.id)) removeCar(c); });
+    if (!towerDue) return;
 
+    lastTowerAt = now;
+    towerEvents = events;
+    if (order === towerOrder) return;
+    towerOrder = order;
     // tower order = position order; leader drawn on top of the map
     f.cars.forEach((d) => towerBody.appendChild(cars.get(d.id).row));
     for (let i = f.cars.length - 1; i >= 0; i--) carsLayer.appendChild(cars.get(f.cars[i].id).g);
@@ -259,7 +414,11 @@
   function updateMarker(c, d, isLeader, now) {
     const color = isLeader ? 'var(--leader)' : classColor(d.cls);
     c.circle.setAttribute('fill', color);
-    setText(c.label, d.code || String(d.pos));
+    const code = d.code || String(d.pos);
+    if (c.label.textContent !== code) {
+      c.label.textContent = code;
+      fitLabel(c);
+    }
     setText(c.title, `P${d.pos} ${d.name}${d.num ? ' #' + d.num : ''}`);
     c.g.classList.toggle('garage', d.garage);
     c.g.classList.toggle('pitting', d.pit);
@@ -288,7 +447,7 @@
     c.dur = jump ? 0 : frameInterval;
   }
 
-  function updateRow(c, d, isLeader, bestOverall) {
+  function updateRow(c, d, isLeader, bestOverall, bests) {
     const { cells } = c;
     if (c.pos && d.pos !== c.pos) flashRow(c.row, d.pos < c.pos ? 'up' : 'down');
     c.pos = d.pos;
@@ -306,6 +465,17 @@
     setText(cells.last, fmtLap(d.last));
     setText(cells.best, fmtLap(d.best));
     cells.best.classList.toggle('best-overall', d.best > 0 && d.best === bestOverall);
+
+    // last lap sectors: purple = session best, green = personal best
+    const sb = (bests && bests.s) || [];
+    cells.sec.forEach((el, i) => {
+      const v = (d.ls || [])[i];
+      setText(el, v > 0 ? v.toFixed(3) : '-');
+      el.classList.toggle('best-overall', v > 0 && v === sb[i]);
+      el.classList.toggle('best-personal', v > 0 && v !== sb[i] && v === (d.bs || [])[i]);
+    });
+    setText(cells.top, d.top > 0 ? String(d.top) : '-');
+    cells.top.classList.toggle('best-overall', d.top > 0 && bests && d.top === bests.top);
 
     let badge = '';
     let cls = '';
@@ -351,7 +521,12 @@
     if (session.endEt > 0) {
       // keep counting between frames while the session runs (green flag)
       const elapsed = session.gamePhase === 5 ? (now - sessionReceivedAt) / 1000 : 0;
-      text = fmtClock(session.endEt - session.et - elapsed);
+      let remaining = session.endEt - session.et - elapsed;
+      // late session info would move the clock back up a little: hold it;
+      // a real jump (a restart, a new session) is shown
+      if (shownRemaining !== null && remaining > shownRemaining && remaining - shownRemaining < 2) remaining = shownRemaining;
+      shownRemaining = remaining;
+      text = fmtClock(remaining);
     } else if (session.maxLaps > 0 && session.maxLaps < 10000) {
       const leader = [...cars.values()].find((c) => c.pos === 1);
       const lap = leader ? Number(leader.last.laps || 0) : 0;

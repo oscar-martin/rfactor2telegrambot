@@ -46,22 +46,36 @@ type Server struct {
 	StartSessionPendingNotification bool
 	BestSectorsForDriver            map[string]Sectors
 	BestLapForDriver                map[string]int
-	TopSpeedForDriver               map[string]map[int]float64
-	DriverToCarId                   map[string]string
-	SessionStarted                  model.ServerStarted
-	LiveSessionInfoDataChan         chan model.LiveSessionInfoData     `json:"-"`
-	LiveStandingHistoryChan         chan model.LiveStandingHistoryData `json:"-"`
-	LiveStandingChan                chan model.LiveStandingData        `json:"-"`
-	ThumbnailChan                   chan resources.Resource            `json:"-"`
-	ServerStartedChan               chan model.ServerStarted           `json:"-"`
-	ServerStoppedChan               chan string                        `json:"-"`
-	FirstDriverEnteredChan          chan model.ServerStarted           `json:"-"`
-	SelectedSessionDataChan         chan model.SelectedSessionData     `json:"-"`
-	CarsPositionChan                chan []model.CarPosition           `json:"-"`
-	cancelDownloadingChan           chan bool                          `json:"-"`
-	LiveMap                         *livemap.LiveMap                   `json:"-"`
-	LiveMapPath                     string                             `json:"liveMapPath"`
-	LiveMapDomain                   string                             `json:"liveMapDomain"`
+	// TopSpeedForDriver holds, per driver, the top speed (km/h) of each lap,
+	// keyed by the lap number counted from 1 across all the driver's stints.
+	TopSpeedForDriver map[string]map[int]float64
+	// driverStints tracks the stint (slot) of each driver, to number the
+	// laps of a driver that left and rejoined the session.
+	driverStints map[string]driverStint
+	// end of session: the last standings, whether the session was seen
+	// running and whether its summary went out already
+	lastStandings []model.StandingDriverData
+	sawRunning    bool
+	summarySent   bool
+	// seenDrivers is the last data of every driver seen in the session, so
+	// drivers who disconnected still appear in the summary
+	seenDrivers             map[string]model.StandingDriverData
+	DriverToCarId           map[string]string
+	SessionStarted          model.ServerStarted
+	LiveSessionInfoDataChan chan model.LiveSessionInfoData     `json:"-"`
+	LiveStandingHistoryChan chan model.LiveStandingHistoryData `json:"-"`
+	LiveStandingChan        chan model.LiveStandingData        `json:"-"`
+	ThumbnailChan           chan resources.Resource            `json:"-"`
+	ServerStartedChan       chan model.ServerStarted           `json:"-"`
+	ServerStoppedChan       chan string                        `json:"-"`
+	FirstDriverEnteredChan  chan model.ServerStarted           `json:"-"`
+	SessionEndedChan        chan model.SessionSummary          `json:"-"`
+	SelectedSessionDataChan chan model.SelectedSessionData     `json:"-"`
+	CarsPositionChan        chan []model.CarPosition           `json:"-"`
+	cancelDownloadingChan   chan bool                          `json:"-"`
+	LiveMap                 *livemap.LiveMap                   `json:"-"`
+	LiveMapPath             string                             `json:"liveMapPath"`
+	LiveMapDomain           string                             `json:"liveMapDomain"`
 }
 
 func NewServer(id, url, domain string) Server {
@@ -165,6 +179,7 @@ func (s *Server) clearDriverStats() {
 	s.DriverToCarId = make(map[string]string)
 	s.BestLapForDriver = make(map[string]int)
 	s.TopSpeedForDriver = make(map[string]map[int]float64)
+	s.driverStints = make(map[string]driverStint)
 }
 
 // reset publishes the "no session" state. It must run on the goroutine that
@@ -192,4 +207,34 @@ func (s *Server) reset() {
 	{
 		s.ServerStoppedChan <- s.ID
 	}
+}
+
+// driverStint is the slot a driver drives in, the laps completed before it
+// and the laps completed in it.
+type driverStint struct {
+	slotID     int
+	lapsBefore int
+	laps       int
+}
+
+// currentLap returns the number of the lap the driver is driving, counted
+// from 1 across all the driver's stints, as the standings history does.
+// A new slot, or a lap count that goes back, starts a new stint.
+func (s *Server) currentLap(d model.StandingDriverData) int {
+	if s.driverStints == nil {
+		s.driverStints = make(map[string]driverStint)
+	}
+	st, found := s.driverStints[d.DriverName]
+	if !found {
+		st = driverStint{slotID: d.SlotID}
+	} else if st.slotID != d.SlotID || d.LapsCompleted < st.laps {
+		// the lap left unfinished does not count: the new stint's first lap
+		// takes its number, as in the standings history
+		lapsBefore := st.lapsBefore + st.laps
+		delete(s.TopSpeedForDriver[d.DriverName], lapsBefore+1)
+		st = driverStint{slotID: d.SlotID, lapsBefore: lapsBefore}
+	}
+	st.laps = d.LapsCompleted
+	s.driverStints[d.DriverName] = st
+	return st.lapsBefore + d.LapsCompleted + 1
 }

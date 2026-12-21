@@ -16,6 +16,9 @@ type frame struct {
 	Track   *frameTrack   `json:"track"`
 	Session *frameSession `json:"session"`
 	Cars    []frameCar    `json:"cars"`
+	Bests   *frameBests   `json:"bests,omitempty"`
+	// where each sector starts, learnt from the cars
+	SectorLines []frameSectorLine `json:"sectorLines,omitempty"`
 }
 
 type frameTrack struct {
@@ -70,6 +73,10 @@ type frameCar struct {
 	Penalties    int     `json:"pen"`
 	FinishStatus string  `json:"fin,omitempty"`
 	Flag         string  `json:"flag,omitempty"`
+	// filled in by records: individual sector times (0 = unknown)
+	LastSectors [3]float64 `json:"ls"`
+	BestSectors [3]float64 `json:"bs"`
+	TopSpeed    float64    `json:"top"`
 }
 
 // buildFrame turns the latest standings and session info into a frame.

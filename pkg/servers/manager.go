@@ -77,6 +77,7 @@ func (sm *Manager) initializeServers(ws *webserver.Manager) error {
 		sm.servers[i].ServerStartedChan = make(chan model.ServerStarted)
 		sm.servers[i].ServerStoppedChan = make(chan string)
 		sm.servers[i].FirstDriverEnteredChan = make(chan model.ServerStarted)
+		sm.servers[i].SessionEndedChan = make(chan model.SessionSummary)
 		sm.servers[i].SelectedSessionDataChan = make(chan model.SelectedSessionData)
 		sm.servers[i].CarsPositionChan = make(chan []model.CarPosition)
 		sm.servers[i].LiveMapPath = fmt.Sprintf("/servers/%d", i)
@@ -121,6 +122,12 @@ func (sm *Manager) initializeServers(ws *webserver.Manager) error {
 		go func(idx int) {
 			for firstDriverEnteredInSession := range sm.servers[idx].FirstDriverEnteredChan {
 				pubsub.FirstDriverEnteredPubSub.Publish(pubsub.PubSubFirstDriverEnteredPreffix, firstDriverEnteredInSession)
+			}
+		}(i)
+
+		go func(idx int) {
+			for summary := range sm.servers[idx].SessionEndedChan {
+				pubsub.SessionEndedPubSub.Publish(pubsub.PubSubSessionEndedPreffix, summary)
 			}
 		}(i)
 

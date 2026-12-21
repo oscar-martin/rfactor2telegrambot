@@ -45,28 +45,56 @@ func NewManager(ctx context.Context, bot *tgbotapi.BotAPI, lister Lister, loc *i
 
 func (m *Manager) Start(exitChan <-chan bool) {
 	startedChan := pubsub.FirstDriverEnteredPubSub.Subscribe(pubsub.PubSubFirstDriverEnteredPreffix)
+	endedChan := pubsub.SessionEndedPubSub.Subscribe(pubsub.PubSubSessionEndedPreffix)
 	for {
 		select {
 		case <-exitChan:
 			return
 		case newSession := <-startedChan:
-			sessionType := strings.ToLower(newSession.SessionType)
-			if isSessionToBeNotified(sessionType) {
+			if st, ok := settingsSessionType(newSession.SessionType); ok {
 				log.Printf("Session to be notified started: %s -> %s\n", newSession.ServerName, newSession.SessionType)
-				switch {
-				case isTestDay(sessionType):
-					m.handleNotification(newSession, settings.TestDay)
-				case isPractice(sessionType):
-					m.handleNotification(newSession, settings.Practice)
-				case isQual(sessionType):
-					m.handleNotification(newSession, settings.Qual)
-				case isWarmup(sessionType):
-					m.handleNotification(newSession, settings.Warmup)
-				case isRace(sessionType):
-					m.handleNotification(newSession, settings.Race)
-				}
+				m.handleNotification(newSession, st)
+			}
+		case summary := <-endedChan:
+			// the summary goes to the users notified of that kind of session
+			if st, ok := settingsSessionType(summary.SessionType); ok {
+				m.handleSummary(summary, st)
 			}
 		}
+	}
+}
+
+// settingsSessionType maps an rFactor 2 session to its notification setting.
+func settingsSessionType(session string) (string, bool) {
+	sessionType := strings.ToLower(session)
+	switch {
+	case isTestDay(sessionType):
+		return settings.TestDay, true
+	case isPractice(sessionType):
+		return settings.Practice, true
+	case isQual(sessionType):
+		return settings.Qual, true
+	case isWarmup(sessionType):
+		return settings.Warmup, true
+	case isRace(sessionType):
+		return settings.Race, true
+	}
+	return "", false
+}
+
+func (m *Manager) handleSummary(summary model.SessionSummary, sessionType string) {
+	recipients, err := m.lister.ListUsersForSessionStarted(sessionType)
+	if err != nil {
+		log.Printf("Error listing users for session summary: %s", err.Error())
+		return
+	}
+	log.Printf("Sending summary of %s -> %s to %d telegram users\n", summary.ServerName, summary.SessionType, len(recipients))
+	if len(recipients) == 0 {
+		return
+	}
+	subject, body := m.formatSummary(summary)
+	if err := m.send(recipients, subject, body); err != nil {
+		log.Printf("Error sending the session summary: %s", err.Error())
 	}
 }
 
@@ -84,33 +112,26 @@ func (m *Manager) handleNotification(newSession model.ServerStarted, sessionType
 }
 
 func (m *Manager) sendNotification(tusers []settings.TelegramUser, newSession model.ServerStarted) error {
-	if len(tusers) == 0 {
-		return nil
-	}
-
-	tg := Telegram{}
-	tg.SetClient(m.bot)
-
-	for _, tuser := range tusers {
-		chatId, _ := strconv.ParseInt(tuser.ChatID, 0, 64)
-		tg.AddReceivers(chatId)
-	}
-
-	n := notify.NewWithServices(tg)
-
 	msg := m.loc.MustLocalize(&i18n.LocalizeConfig{
-		// MessageID: "notification.sessionStarted",
 		DefaultMessage: &i18n.Message{
 			ID:    "notification.sessionStarted",
 			Other: "New session started:",
 		},
 	})
+	return m.send(tusers, msg, newSession.String())
+}
 
-	err := n.Send(m.ctx, msg, newSession.String())
-	if err != nil {
-		return err
+func (m *Manager) send(tusers []settings.TelegramUser, subject, body string) error {
+	if len(tusers) == 0 {
+		return nil
 	}
-	return nil
+	tg := Telegram{}
+	tg.SetClient(m.bot)
+	for _, tuser := range tusers {
+		chatId, _ := strconv.ParseInt(tuser.ChatID, 0, 64)
+		tg.AddReceivers(chatId)
+	}
+	return notify.NewWithServices(tg).Send(m.ctx, subject, body)
 }
 
 func isTestDay(sessionType string) bool {

@@ -70,7 +70,7 @@ func (la *LiveApp) updateKeyboard() {
 		if idx%2 == 0 {
 			buttons = append(buttons, []tgbotapi.KeyboardButton{})
 		}
-		buttons[len(buttons)-1] = append(buttons[len(buttons)-1], tgbotapi.NewKeyboardButton(la.servers[idx].StatusAndName()))
+		buttons[len(buttons)-1] = append(buttons[len(buttons)-1], tgbotapi.NewKeyboardButton(la.buttonLabel(idx)))
 	}
 	backButtonRow := tgbotapi.NewKeyboardButtonRow(
 		tgbotapi.NewKeyboardButton(la.appMenu.ButtonBackTo()),
@@ -82,6 +82,19 @@ func (la *LiveApp) updateKeyboard() {
 	menuKeyboard := tgbotapi.NewReplyKeyboard()
 	menuKeyboard.Keyboard = buttons
 	la.menuKeyboard = menuKeyboard
+}
+
+// buttonLabel is the button of a server in the live menu. Servers reporting
+// the same name get their configured id appended, so each button opens its
+// own server.
+func (la *LiveApp) buttonLabel(idx int) string {
+	srv := la.servers[idx]
+	for i := range la.servers {
+		if i != idx && la.servers[i].Name == srv.Name {
+			return fmt.Sprintf("%s %s", srv.Status(), serverLabel(srv.Name, srv.ID))
+		}
+	}
+	return srv.StatusAndName()
 }
 
 func (la *LiveApp) getButtonSettingsTitle() string {

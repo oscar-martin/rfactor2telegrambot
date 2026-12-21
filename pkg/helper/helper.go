@@ -3,6 +3,7 @@ package helper
 import (
 	"fmt"
 	"hash/fnv"
+	"math"
 	"strings"
 )
 
@@ -11,10 +12,9 @@ func SecondsToMinutes(seconds float64) string {
 	if seconds <= 0 {
 		return "-"
 	}
-	minutes := int(seconds / 60)
-	seconds = seconds - float64(minutes*60)
-	milliseconds := int((seconds - float64(int(seconds))) * 1000)
-	return fmt.Sprintf("%02d:%02d.%03d", minutes, int(seconds), milliseconds)
+	// round to the millisecond: truncating shows 95.1 as 01:35.099
+	ms := int64(math.Round(seconds * 1000))
+	return fmt.Sprintf("%02d:%02d.%03d", ms/60000, ms/1000%60, ms%1000)
 }
 
 func SecondsToDiff(seconds float64) string {

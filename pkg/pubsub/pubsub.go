@@ -15,6 +15,7 @@ const (
 	PubSubSessionStoppedPreffix      = "sessionStopped_"
 	PubSubSelectedSessionDataPreffix = "selectedSessionData_"
 	PubSubCarsPositionPreffix        = "carsPosition_"
+	PubSubSessionEndedPreffix        = "sessionEnded_"
 )
 
 var (
@@ -27,4 +28,5 @@ var (
 	FirstDriverEnteredPubSub  = NewPubSub[model.ServerStarted]()
 	SelectedSessionDataPubSub = NewPubSub[model.SelectedSessionData]()
 	CarsPositionPubSub        = NewPubSub[[]model.CarPosition]()
+	SessionEndedPubSub        = NewPubSub[model.SessionSummary]()
 )

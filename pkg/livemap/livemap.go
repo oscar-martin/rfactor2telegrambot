@@ -54,6 +54,8 @@ type LiveMap struct {
 	transform      *trackTransform
 	sessionInfo    *model.SessionInfo
 	standings      []model.StandingDriverData
+	records        *records
+	sectors        *sectorTracker
 	dirty          bool
 	clients        map[*client]struct{}
 
@@ -67,6 +69,8 @@ func NewLiveMap(r *mux.Router, serverId, path string, loc *i18n.Localizer) *Live
 		path:            path,
 		loc:             loc,
 		clients:         map[*client]struct{}{},
+		records:         newRecords(),
+		sectors:         newSectorTracker(),
 		standingsChan:   pubsub.LiveStandingDataPubSub.SubscribeLatest(pubsub.PubSubDriversSessionPreffix + serverId),
 		sessionInfoChan: pubsub.LiveSessionInfoDataPubSub.SubscribeLatest(pubsub.PubSubSessionInfoPreffix + serverId),
 	}
@@ -93,12 +97,16 @@ func (lm *LiveMap) run() {
 		case lsd := <-lm.standingsChan:
 			lm.mu.Lock()
 			lm.standings = lsd.Drivers
+			lm.records.update(lsd.Drivers)
+			lm.sectors.update(lsd.Drivers)
 			lm.dirty = true
 			lm.mu.Unlock()
 		case lsi := <-lm.sessionInfoChan:
 			si := lsi.SessionInfo
 			lm.mu.Lock()
 			lm.sessionInfo = &si
+			lm.records.startSession(si.TrackName + "/" + si.Session)
+			lm.sectors.forTrack(si.TrackName)
 			lm.dirty = true
 			lm.mu.Unlock()
 		case <-ticker.C:
@@ -136,6 +144,10 @@ func (lm *LiveMap) encodeLocked() ([]byte, error) {
 	// timing tower works while the track map is still being downloaded.
 	running := lm.sessionRunning || (lm.sessionInfo != nil && lm.sessionInfo.TrackName != "")
 	f := buildFrame(running, lm.track, lm.sessionInfo, lm.standings, lm.transform)
+	lm.records.apply(&f, lm.standings)
+	if f.Running {
+		f.SectorLines = lm.sectors.lines(lm.transform)
+	}
 	return json.Marshal(f)
 }
 
@@ -173,6 +185,8 @@ func (lm *LiveMap) StopSession() {
 	lm.transform = nil
 	lm.standings = nil
 	lm.sessionInfo = nil
+	lm.records.reset()
+	lm.sectors.reset()
 	lm.dirty = true
 }
 

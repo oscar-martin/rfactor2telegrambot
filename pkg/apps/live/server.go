@@ -58,6 +58,11 @@ func displayName(lsid model.LiveSessionInfoData) string {
 	return lsid.ServerName
 }
 
+// serverLabel is the name of a server that shares its name with another.
+func serverLabel(name, id string) string {
+	return fmt.Sprintf("%s (%s)", name, id)
+}
+
 func NewServerApp(bot *tgbotapi.BotAPI, appMenu menus.ApplicationMenu, serverID, serverURL string, loc *i18n.Localizer) *ServerApp {
 	sa := &ServerApp{
 		bot:                           bot,
@@ -173,6 +178,7 @@ func (sa *ServerApp) AcceptButton(button string) (bool, func(ctx context.Context
 	// from the configured name used by the submenu buttons
 	name := sanitizeServerName(button)
 	if name == displayName(sa.liveSessionInfoData) ||
+		name == serverLabel(displayName(sa.liveSessionInfoData), sa.serverID) ||
 		name == sa.liveSessionInfoData.ServerName ||
 		name == sa.getButtonInfoTitle()+" "+sa.liveSessionInfoData.ServerName {
 		return true, func(ctx context.Context, chatId int64) error {

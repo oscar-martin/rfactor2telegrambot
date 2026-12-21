@@ -28,3 +28,17 @@ func TestGetDriverCodeName(t *testing.T) {
 		}
 	}
 }
+
+func TestSecondsToMinutesRounds(t *testing.T) {
+	for in, want := range map[float64]string{
+		95.1:     "01:35.100",
+		59.9996:  "01:00.000",
+		125.0004: "02:05.000",
+		0.5:      "00:00.500",
+		-1:       "-",
+	} {
+		if got := SecondsToMinutes(in); got != want {
+			t.Errorf("SecondsToMinutes(%v) = %q, want %q", in, got, want)
+		}
+	}
+}

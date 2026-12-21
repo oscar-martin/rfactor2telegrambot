@@ -7,7 +7,7 @@
   --muted: #9aa0aa;
   --leader: #f2c94c;
   --car: #e8eaed;
-  --car-stroke: #111;
+  --car-stroke: rgba(8, 10, 14, .85);
   --selected: #4fc3f7;
   --purple: #b388ff;
   --green: #4caf50;
@@ -82,7 +82,8 @@ body {
 .layout {
   flex: 1;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(340px, 520px);
+  /* the tower takes the width its columns need; the map gets the rest */
+  grid-template-columns: minmax(0, 1fr) auto;
   min-height: 0;
 }
 
@@ -108,6 +109,8 @@ body {
 .overlay[hidden] { display: none; }
 
 .tower-panel {
+  max-width: 64vw;
+  min-width: 340px;
   overflow: auto;
   border-left: 1px solid var(--line);
   background: var(--panel);
@@ -152,6 +155,17 @@ body {
 .drv-name { color: var(--muted); font-size: .8rem; overflow: hidden; text-overflow: ellipsis; max-width: 12em; }
 
 .best-overall { color: var(--purple); font-weight: 700; }
+.best-personal { color: var(--green); }
+.tower .c-sec span { display: inline-block; min-width: 4.2em; font-size: .8rem; }
+
+/* medium screens: drop the full names first, then the interval and sectors */
+@media (max-width: 1450px) {
+  .drv-name { display: none; }
+}
+@media (max-width: 1200px) {
+  .tower .c-int, .tower .c-sec { display: none; }
+}
+.tower .c-top { min-width: 3em; }
 
 .badge {
   display: inline-block;
@@ -170,10 +184,27 @@ body {
 #trackLayer [stroke="#000000"] { stroke: #4a5160; }
 #trackLayer [stroke="#888888"] { stroke: #2c313c; }
 
-/* ---------- cars on the map ---------- */
-.car circle { stroke: var(--car-stroke); }
-.car text {
+/* ---------- sectors: learnt lines and yellow stretches ---------- */
+.sector-line { stroke: rgba(230, 233, 240, .75); stroke-linecap: round; }
+.sector-line.finish { stroke: #fff; }
+.sector-label {
+  fill: var(--muted);
   font-weight: 700;
+  text-anchor: middle;
+  dominant-baseline: central;
+  pointer-events: none;
+}
+#trackLayer path.sector-yellow { stroke: var(--yellow, #f2c94c); opacity: 0; transition: opacity .4s; }
+#trackLayer path.sector-yellow.on { opacity: .85; }
+
+/* ---------- cars on the map ---------- */
+.car circle {
+  stroke: var(--car-stroke);
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, .75));
+  transition: opacity .3s;
+}
+.car text {
+  font-weight: 800;
   text-anchor: middle;
   dominant-baseline: central;
   fill: #111;
@@ -181,8 +212,8 @@ body {
 }
 .car { cursor: pointer; }
 .car.garage { opacity: .35; }
-.car.pitting circle { stroke: var(--pit); }
-.car.selected circle { stroke: var(--selected); }
+.car.pitting { opacity: .55; }
+.car.selected circle { stroke: #fff; }
 
 /* ---------- small screens: tower below the map ---------- */
 @media (max-width: 900px) {
@@ -191,10 +222,10 @@ body {
   .map-panel { padding: 4px; }
   /* the map takes the height its proportions need, no empty bands */
   #map { height: auto; max-height: 65vh; }
-  .tower-panel { border-left: none; border-top: 1px solid var(--line); overflow-x: auto; }
+  .tower-panel { border-left: none; border-top: 1px solid var(--line); overflow-x: auto; max-width: none; min-width: 0; }
   .tower { font-size: .85rem; }
   .tower td, .tower th { padding: 6px 4px; }
-  .tower .c-int, .tower .c-last { display: none; }
+  .tower .c-int, .tower .c-last, .tower .c-sec { display: none; }
   .drv-name { display: none; }
   .topbar { padding: 8px 12px; gap: 8px 16px; }
   .session-stats { gap: 12px; }

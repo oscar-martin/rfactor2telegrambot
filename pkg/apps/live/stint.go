@@ -274,7 +274,12 @@ func (sa *StintApp) sendStintData(chatId int64, messageId *int, driverData []mod
 		case getInlineKeyboardSectors(sa.loc):
 			t.AppendHeader(table.Row{getLapHeader(sa.loc), infoType})
 		}
-		for idx, lapData := range driverData {
+		for _, lapData := range driverData {
+			// the entry with TotalLaps n holds lap n; 0 is the start, with no lap
+			if lapData.TotalLaps < 1 {
+				continue
+			}
+			lapNumber := fmt.Sprintf("%d", int(lapData.TotalLaps))
 			switch infoType {
 			case getInlineKeyboardTimes(sa.loc):
 				topSpeed := "-"
@@ -283,7 +288,7 @@ func (sa *StintApp) sendStintData(chatId int64, messageId *int, driverData []mod
 				}
 
 				t.AppendRow([]interface{}{
-					fmt.Sprintf("%d", idx+1),
+					lapNumber,
 					helper.SecondsToMinutes(lapData.LapTime),
 					topSpeed,
 				})
@@ -299,7 +304,7 @@ func (sa *StintApp) sendStintData(chatId int64, messageId *int, driverData []mod
 				}
 
 				t.AppendRow([]interface{}{
-					fmt.Sprintf("%d", idx+1),
+					lapNumber,
 					fmt.Sprintf("%s %s %s", helper.ToSectorTime(ls1), helper.ToSectorTime(ls2), helper.ToSectorTime(ls3)),
 				})
 			}

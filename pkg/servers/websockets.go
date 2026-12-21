@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
 	"path"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -186,6 +188,13 @@ func (s *Server) handleMessage(m Message) {
 		}
 
 		lsd, cp := s.fromMessageToLiveStandingData(s.Name, s.ID, sdd)
+		s.lastStandings = lsd.Drivers
+		if s.seenDrivers == nil {
+			s.seenDrivers = map[string]model.StandingDriverData{}
+		}
+		for _, d := range lsd.Drivers {
+			s.seenDrivers[d.DriverName] = d
+		}
 		s.LiveStandingChan <- lsd
 		s.CarsPositionChan <- cp
 
@@ -196,6 +205,7 @@ func (s *Server) handleMessage(m Message) {
 			return
 		}
 		s.trackSessionChange(si)
+		s.trackSessionEnd(si)
 		s.LiveSessionInfoDataChan <- s.fromMessageToLiveSessionInfoData(s.Name, s.ID, &si)
 	}
 }
@@ -215,6 +225,8 @@ func (s *Server) trackSessionChange(si model.SessionInfo) {
 		log.Printf("Server %s changed session: %s/%s -> %s/%s\n", s.Name, started.TrackName, started.SessionType, si.TrackName, si.Session)
 		s.clearDriverStats()
 	}
+	s.lastStandings, s.sawRunning, s.summarySent = nil, false, false
+	s.seenDrivers = map[string]model.StandingDriverData{}
 	s.SessionStarted = model.ServerStarted{
 		ServerName:  s.Name,
 		ServerID:    s.ID,
@@ -237,7 +249,15 @@ func (s *Server) fromMessageToLiveStandingHistoryData(serverName, serverID strin
 	for k := range *idToDriverDataSlice {
 		sortedKeys = append(sortedKeys, k)
 	}
-	sort.Strings(sortedKeys)
+	// slot ids are numbers: "10" goes after "9"
+	sort.Slice(sortedKeys, func(i, j int) bool {
+		a, errA := strconv.Atoi(sortedKeys[i])
+		b, errB := strconv.Atoi(sortedKeys[j])
+		if errA != nil || errB != nil {
+			return sortedKeys[i] < sortedKeys[j]
+		}
+		return a < b
+	})
 
 	playersPosition := map[string]int{}
 
@@ -280,10 +300,12 @@ func (s *Server) fromMessageToLiveStandingHistoryData(serverName, serverID strin
 				}
 				playersPosition[driverName] = playerPosition
 				driversData[i].CarId = carId
+				// the entry with TotalLaps n holds the time of lap n
+				driversData[i].TopSpeed = -1.0
 				if topSpeedForDriverFound {
-					driversData[i].TopSpeed = topSpeedForDriver[i]
-				} else {
-					driversData[i].TopSpeed = -1.0
+					if kph, found := topSpeedForDriver[int(driversData[i].TotalLaps)]; found {
+						driversData[i].TopSpeed = kph
+					}
 				}
 				s1 := driversData[i].SectorTime1
 				s2 := -1.0
@@ -355,6 +377,9 @@ func (s *Server) fromMessageToLiveStandingData(serverName, serverID string, data
 			cp.DriverShortName = helper.GetDriverCodeName(data[i].DriverName)
 			carsPosition = append(carsPosition, cp)
 		}
+		// lap in progress, numbered as in the standings history
+		lap := s.currentLap(data[i])
+
 		// update topSpeed
 		{
 			topSpeedPerLaps, found := s.TopSpeedForDriver[data[i].DriverName]
@@ -362,14 +387,12 @@ func (s *Server) fromMessageToLiveStandingData(serverName, serverID string, data
 				s.TopSpeedForDriver[data[i].DriverName] = map[int]float64{}
 				topSpeedPerLaps = s.TopSpeedForDriver[data[i].DriverName]
 			}
-			topSpeed, found := topSpeedPerLaps[data[i].LapsCompleted]
 			speed := data[i].CarVelocity.Velocity * 3.6
-			if !found {
-				topSpeedPerLaps[data[i].LapsCompleted] = speed
-			} else if topSpeed < speed {
-				topSpeedPerLaps[data[i].LapsCompleted] = speed
+			if topSpeed, found := topSpeedPerLaps[lap]; !found || topSpeed < speed {
+				topSpeedPerLaps[lap] = speed
 			}
-			data[i].TopSpeedPerLap = topSpeedPerLaps
+			// a copy: the map is still written here while the apps read it
+			data[i].TopSpeedPerLap = maps.Clone(topSpeedPerLaps)
 		}
 
 		// update best sectors
@@ -385,9 +408,8 @@ func (s *Server) fromMessageToLiveStandingData(serverName, serverID string, data
 		// update best lap
 		{
 			if data[i].BestLapTime == data[i].LastLapTime && data[i].BestLapTime > 0.0 {
-				lap := data[i].LapsCompleted - 1
-				data[i].BestLap = lap
-				s.BestLapForDriver[data[i].DriverName] = lap
+				data[i].BestLap = lap - 1
+				s.BestLapForDriver[data[i].DriverName] = lap - 1
 			} else {
 				bestLap, found := s.BestLapForDriver[data[i].DriverName]
 				if !found {
@@ -425,4 +447,106 @@ func (s *Server) fromMessageToLiveSessionInfoData(serverName, serverID string, d
 		ServerID:    serverID,
 		SessionInfo: *data,
 	}
+}
+
+// gamePhaseSessionOver is rFactor 2's game phase once the session has ended.
+const gamePhaseSessionOver = 8
+
+// trackSessionEnd sends the summary of a session once, when it goes over.
+// A session the bot did not see running (it connected after the end) gets
+// no summary.
+func (s *Server) trackSessionEnd(si model.SessionInfo) {
+	if si.GamePhase != gamePhaseSessionOver {
+		s.sawRunning = true
+		return
+	}
+	if !s.sawRunning || s.summarySent || len(s.lastStandings) == 0 || s.SessionEndedChan == nil {
+		return
+	}
+	s.summarySent = true
+	log.Printf("Session over in server %s: %s/%s\n", s.Name, si.TrackName, si.Session)
+	s.SessionEndedChan <- buildSessionSummary(s.SessionStarted, s.lastStandings, s.seenDrivers)
+}
+
+// buildSessionSummary classifies the drivers of the last standings. Drivers
+// seen earlier in the session but gone at the end (they disconnected) are
+// added too: in a race at the bottom as DNF, otherwise by their best lap.
+func buildSessionSummary(started model.ServerStarted, standings []model.StandingDriverData, seen map[string]model.StandingDriverData) model.SessionSummary {
+	sum := model.SessionSummary{
+		ServerName:  started.ServerName,
+		ServerID:    started.ServerID,
+		SessionType: started.SessionType,
+		TrackName:   started.TrackName,
+	}
+	for _, d := range standings {
+		r := model.SessionResult{
+			Position:     d.Position,
+			DriverName:   d.DriverName,
+			Laps:         d.LapsCompleted,
+			BestLapTime:  d.BestLapTime,
+			GapToLeader:  d.TimeBehindLeader,
+			LapsBehind:   d.LapsBehindLeader,
+			Pitstops:     d.Pitstops,
+			FinishStatus: d.FinishStatus,
+		}
+		for _, kmh := range d.TopSpeedPerLap {
+			r.TopSpeed = math.Max(r.TopSpeed, kmh)
+		}
+		sum.Results = append(sum.Results, r)
+	}
+	sort.SliceStable(sum.Results, func(i, j int) bool { return sum.Results[i].Position < sum.Results[j].Position })
+
+	present := map[string]bool{}
+	for _, d := range standings {
+		present[d.DriverName] = true
+	}
+	var gone []model.SessionResult
+	for name, d := range seen {
+		if present[name] {
+			continue
+		}
+		r := model.SessionResult{
+			DriverName:   name,
+			Laps:         d.LapsCompleted,
+			BestLapTime:  d.BestLapTime,
+			Pitstops:     d.Pitstops,
+			FinishStatus: d.FinishStatus,
+		}
+		for _, kmh := range d.TopSpeedPerLap {
+			r.TopSpeed = math.Max(r.TopSpeed, kmh)
+		}
+		gone = append(gone, r)
+	}
+	if len(gone) == 0 {
+		return sum
+	}
+	race := strings.HasPrefix(strings.ToUpper(started.SessionType), "RACE")
+	if race {
+		// most laps first
+		sort.SliceStable(gone, func(i, j int) bool {
+			if gone[i].Laps != gone[j].Laps {
+				return gone[i].Laps > gone[j].Laps
+			}
+			return gone[i].DriverName < gone[j].DriverName
+		})
+		for i := range gone {
+			if !strings.Contains(strings.ToUpper(gone[i].FinishStatus), "DQ") {
+				gone[i].FinishStatus = "FSTAT_DNF"
+			}
+		}
+		sum.Results = append(sum.Results, gone...)
+	} else {
+		sum.Results = append(sum.Results, gone...)
+		sort.SliceStable(sum.Results, func(i, j int) bool {
+			a, b := sum.Results[i].BestLapTime, sum.Results[j].BestLapTime
+			if (a > 0) != (b > 0) {
+				return a > 0
+			}
+			return a > 0 && a < b
+		})
+	}
+	for i := range sum.Results {
+		sum.Results[i].Position = i + 1
+	}
+	return sum
 }

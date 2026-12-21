@@ -185,6 +185,27 @@ type ServerStarted struct {
 	EventTime   float64 `json:"eventTime"`
 }
 
+// SessionSummary is the classification of a session that has just ended.
+type SessionSummary struct {
+	ServerName  string          `json:"serverName"`
+	ServerID    string          `json:"serverId"`
+	SessionType string          `json:"sessionType"`
+	TrackName   string          `json:"trackName"`
+	Results     []SessionResult `json:"results"`
+}
+
+type SessionResult struct {
+	Position     int     `json:"position"`
+	DriverName   string  `json:"driverName"`
+	Laps         int     `json:"laps"`
+	BestLapTime  float64 `json:"bestLapTime"`
+	GapToLeader  float64 `json:"gapToLeader"`
+	LapsBehind   float64 `json:"lapsBehind"`
+	TopSpeed     float64 `json:"topSpeed"` // km/h
+	Pitstops     int     `json:"pitstops"`
+	FinishStatus string  `json:"finishStatus"`
+}
+
 func (ss ServerStarted) String() string {
 	return fmt.Sprintf("  ▸ Servidor: %s\n  ▸ Sesión: %s\n  ▸ Circuito: %s", ss.ServerName, ss.SessionType, ss.TrackName)
 }
